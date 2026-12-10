@@ -257,14 +257,17 @@
              takes over once the sidebar is gone (ui/shell.js). -->
         <button id="sidebar-toggle" type="button" title="Hide sidebar (Alt+B)"
                 aria-controls="sidebar" aria-expanded="true">☰</button>
-        <button id="new-buffer" type="button" title="New buffer (Alt+N)">+</button>
+        <button id="new-buffer" type="button" title="New buffer (Alt+N)">
+          <span class="new-btn-plus">+</span>
+          <span id="new-space-label" class="new-btn-label" hidden></span>
+        </button>
         <!-- Shown by ui/sidebar.js whenever #new-buffer targets a space (the
              device's New notes space or a Space Window), so a local note stays
              one click away without changing Settings. Hidden here so
              Local-only starts never flash two buttons. -->
         <button id="new-local-buffer" type="button" title="New local note" hidden>
-          <span class="new-local-plus">+</span>
-          <span class="new-local-label">local</span>
+          <span class="new-btn-plus">+</span>
+          <span class="new-btn-label">local</span>
         </button>
       </div>
       <!-- Everything that can grow lives here. The scroll and the sidebar
