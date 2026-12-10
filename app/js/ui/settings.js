@@ -528,9 +528,9 @@ const SECTIONS = [
         type: "info",
         key: "model-state",
         label: "vLLM model",
-        hint: "Server model for Czech diacritics.",
+        hint: "Server language model.",
         more:
-          "Used by “Add diacritics (vllm)” to restore missing Czech diacritics. " +
+          "Used by “Ask model (vllm)” and “Add diacritics (vllm)”. " +
           "Configure it on your sync server by passing -e VRTTI_MODEL_URL=http://<host>:8000/v1 and " +
           "-e VRTTI_MODEL_NAME=<model> (plus -e VRTTI_MODEL_KEY if needed) to docker run. " +
           "Checked live when you open Settings (at most every 30 seconds).",

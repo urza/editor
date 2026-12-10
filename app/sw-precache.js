@@ -1,5 +1,5 @@
 self.__PRECACHE = {
-  "version": "3a94f0ba5833",
+  "version": "8a4524c47b85",
   "spellVersion": "473062271b5f",
   "app": [
     "./",
@@ -53,6 +53,7 @@ self.__PRECACHE = {
     "./js/ui/history.js",
     "./js/ui/icons.js",
     "./js/ui/menu.js",
+    "./js/ui/modelprompt.js",
     "./js/ui/newbutton.js",
     "./js/ui/pin.js",
     "./js/ui/resizer.js",

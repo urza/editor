@@ -791,6 +791,10 @@ body {
 #status-state { color: #9aa7b4; font-size: inherit; min-width: 1.4em; opacity: 1; }
 #status-state.problem { color: var(--st-caret); }
 
+/* Ask model (vllm) button before zoom: text-only, quiet like #status-zoom. */
+#status-model { color: var(--st-gutter-fg); font-size: var(--ui-sm); }
+#status-model:hover { color: var(--st-sidebar-heading); }
+
 /* Note zoom indicator (ui/zoom.js): the label is the percent of the open
    note, 100 % too. A click resets. */
 #status-zoom { color: var(--st-gutter-fg); font-size: var(--ui-sm); }
@@ -3372,4 +3376,94 @@ html.phone .settings-row[data-key="sidebar-new"] { display: none; }
 .dialog-step-ok > :first-child { color: #99C794; }
 /* The line below the grid of Settings › Devices: what the last tick does. */
 .settings-grid-note { color: #99C794; }
+
+/* "Ask model (vllm)" dialog (ui/modelprompt.js). Fixed target width so adding
+   the Answer box and six action buttons does not widen the dialog mid-flow. */
+.model-dialog {
+  width: min(calc(520px * var(--ui-scale)), calc(100vw - 32px));
+}
+.dialog-head-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.dialog-head-row .dialog-title { margin-bottom: 0; }
+.dialog-model-tag {
+  font-size: var(--ui-xs);
+  color: var(--st-gutter-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dialog-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.model-scope-row { display: flex; gap: 6px; }
+html.phone .model-scope-row { flex-direction: column; }
+.model-scope-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid #47515c;
+  border-radius: 3px;
+  background: var(--st-sidebar-bg);
+  color: var(--st-sidebar-label);
+  font: inherit;
+  font-size: var(--ui-sm);
+  cursor: pointer;
+  text-align: left;
+}
+.model-scope-btn:hover:not(:disabled) {
+  background: var(--st-sidebar-selected);
+  color: var(--st-sidebar-heading);
+}
+.model-scope-btn[aria-pressed="true"] {
+  border-color: rgba(102, 153, 204, 0.65);
+  background: rgba(102, 153, 204, 0.16);
+  color: var(--st-foreground);
+}
+.model-scope-btn:disabled { opacity: 0.42; cursor: default; }
+.model-scope-count { font-size: var(--ui-xs); color: var(--st-gutter-fg); }
+.model-scope-btn[aria-pressed="true"] .model-scope-count { color: #9bbce0; }
+.model-prompt-input {
+  resize: vertical;
+  line-height: 1.45;
+  min-height: calc(54px * var(--ui-scale));
+}
+.model-waiting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid #47515c;
+  border-radius: 3px;
+  background: var(--st-sidebar-bg);
+  color: var(--st-caret);
+  font-size: var(--ui-sm);
+}
+/* display: flex above beats the user agent's [hidden] rule without this line. */
+.model-waiting[hidden] { display: none; }
+.model-answer-box {
+  color: var(--st-foreground);
+  line-height: 1.5;
+  max-height: min(38vh, calc(220px * var(--ui-scale)));
+}
+.model-dialog .dialog-actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.dialog-actions-left {
+  margin-right: auto;
+  display: flex;
+  gap: 8px;
+}
 

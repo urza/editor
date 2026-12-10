@@ -46,10 +46,12 @@ builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 
 builder.Services.AddSingleton(new Db(dbPath));
 // TryAdd: the tests register a clock of their own first, to expire a join code.
 builder.Services.TryAddSingleton(TimeProvider.System);
-// The user's language model for "Add diacritics (vllm)", if VRTTI_MODEL_URL is set.
+// The user's language model for "Add diacritics (vllm)" and "Ask model (vllm)", if VRTTI_MODEL_URL is set.
 builder.Services.AddSingleton(ModelSettings.FromEnvironment());
 builder.Services.AddSingleton<ModelCheckCache>();
-builder.Services.AddHttpClient<DiacriticsModel>();
+// InfiniteTimeSpan disables HttpClient's 100 s default so Model.cs owns every timeout
+// (30 s for a diacritics paragraph, 4 min for a whole-note custom prompt).
+builder.Services.AddHttpClient<DiacriticsModel>(client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy
     .WithOrigins(origins)
     // The X-Vrtti-* headers name the caller of a model request for the log (Model.cs).
@@ -154,18 +156,18 @@ SpaceApi.Map(api);
 IntroductionApi.Map(api);
 
 // Behind the token, unlike /version: whether a model exists is nobody else's business.
-// "diacritics" says only that a model is set, and the app shows "Add diacritics (vllm)"
-// on it even when the model does not answer now: vLLM can start after the app.
+// "diacritics" and "prompt" say only that a model is set, and the app shows the vLLM
+// actions on it even when the model does not answer now: vLLM can start after the app.
 // "state" is a live check (Model.cs, Check) for Settings and for curl.
 api.MapGet("/model", async (DiacriticsModel model) =>
 {
     if (!model.Available)
     {
-        return Results.Ok(new { diacritics = false });
+        return Results.Ok(new { diacritics = false, prompt = false });
     }
 
     var check = await model.Check();
-    return Results.Ok(new { diacritics = true, name = model.Name, state = check.State, served = check.Served, why = check.Why });
+    return Results.Ok(new { diacritics = true, prompt = true, name = model.Name, state = check.State, served = check.Served, why = check.Why });
 });
 
 // One paragraph in, the same paragraph with diacritics out (.work/mixed-spellcheck/plan.md).
@@ -213,6 +215,60 @@ api.MapPost("/model/diacritics", async (DiacriticsModel model, DiacriticsRequest
     return answer.Text is null
         ? Results.Json(new ErrorResponse("the model did not answer"), statusCode: StatusCodes.Status502BadGateway)
         : Results.Ok(new DiacriticsResponse(answer.Text));
+});
+
+// Custom prompt on a selection or a whole note ("Ask model (vllm)").
+// Logs character counts, device, timing, and relay state only, never the prompt, note, or answer.
+api.MapPost("/model/prompt", async (DiacriticsModel model, PromptRequest request, HttpContext context, ILogger<DiacriticsModel> log) =>
+{
+    if (!model.Available)
+    {
+        return Results.NotFound(new ErrorResponse("no model"));
+    }
+
+    if (string.IsNullOrWhiteSpace(request.Prompt))
+    {
+        return Results.BadRequest(new ErrorResponse("prompt is required"));
+    }
+
+    if (string.IsNullOrWhiteSpace(request.Text))
+    {
+        return Results.BadRequest(new ErrorResponse("text is required"));
+    }
+
+    var (device, run, _) = DiacriticsModel.Caller(context.Request.Headers);
+    if (request.Prompt.Length > DiacriticsModel.MaxPromptChars)
+    {
+        log.LogWarning("prompt run {Run} from {Device}: refused, {Chars} prompt characters is above the limit",
+            run, device, request.Prompt.Length);
+        return Results.Json(new ErrorResponse("prompt too long"), statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
+    if (request.Text.Length > DiacriticsModel.MaxPromptTextChars)
+    {
+        log.LogWarning("prompt run {Run} from {Device}: refused, {Chars} text characters is above the limit",
+            run, device, request.Text.Length);
+        return Results.Json(new ErrorResponse("text too long"), statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
+    log.LogInformation("prompt run {Run} from {Device}: asked, {PromptChars} prompt characters, {Chars} text characters",
+        run, device, request.Prompt.Length, request.Text.Length);
+    var answer = await model.AskPrompt(request.Prompt, request.Text, context.RequestAborted);
+    var outcome = answer.Text is null ? answer.Outcome : $"{answer.Outcome}, {answer.Text.Length} characters out";
+
+    context.Response.OnCompleted(() =>
+    {
+        var left = context.RequestAborted.IsCancellationRequested;
+        var level = left || answer.Text is null ? LogLevel.Warning : LogLevel.Information;
+        var relay = !left ? (answer.Text is null ? "502 relayed" : "relayed")
+            : answer.Outcome.StartsWith("the device left") ? "not relayed" : "not relayed, the device left";
+        log.Log(level, "prompt run {Run}: {Outcome}, {Relay}", run, outcome, relay);
+        return Task.CompletedTask;
+    });
+
+    return answer.Text is null
+        ? Results.Json(new ErrorResponse("the model did not answer"), statusCode: StatusCodes.Status502BadGateway)
+        : Results.Ok(new PromptResponse(answer.Text));
 });
 
 api.MapGet("/changes", (HttpContext context, Db db, long? since, int? limit, string? spaces, int? content) =>

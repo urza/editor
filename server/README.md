@@ -145,8 +145,9 @@ token) and `POST /api/joins/redeem` (no token). Request bodies are limited to 10
 | `GET`    | `/api/docs/{id}/revisions`        | History, newest first, without content.               |
 | `GET`    | `/api/docs/{id}/revisions/{rev}`  | One revision, or 404.                                 |
 | `DELETE` | `/api/docs/{id}/revisions?below=` | `{ purged }`. Removes revisions below `below`. The newest one always stays. |
-| `GET`    | `/api/model`                      | `{ diacritics: false }` without `VRTTI_MODEL_URL`. With it: `{ diacritics: true, name, state, served, why }`, where `state` is `answers`, `not answering` or `name not served` (a live check, see "Language model"). |
+| `GET`    | `/api/model`                      | `{ diacritics: false, prompt: false }` without `VRTTI_MODEL_URL`. With it: `{ diacritics: true, prompt: true, name, state, served, why }`, where `state` is `answers`, `not answering` or `name not served` (a live check, see "Language model"). |
 | `POST`   | `/api/model/diacritics`           | Body `{ text }`, one paragraph of at most 20,000 characters. 200 `{ text }` with the answer of the model. 404 without a model, 413 above the limit, 502 when the model fails or takes more than 30 seconds. |
+| `POST`   | `/api/model/prompt`               | Body `{ prompt, text }` (at most 20,000 prompt characters and 200,000 text characters). 200 `{ text }` with the answer of the model. 404 without a model, 413 above the limit, 502 when the model fails or takes more than 4 minutes. |
 
 Push body:
 
@@ -182,14 +183,14 @@ A change row (from `/api/changes`, `/api/docs/{id}` and one revision) has the fi
 
 ## Language model
 
-With `VRTTI_MODEL_URL` set, the server offers "Add diacritics (vllm)" to the app. For
-each paragraph it makes one chat request with temperature 0 and a fixed Czech
-instruction: add the missing diacritics and change nothing else. The instruction is in
-`Vrtti.Server/Model.cs`; a caller can not send another one, so the endpoint can not be used
-as a general door to the model. The app sends up to 16 paragraphs at the same time, and
-vLLM batches them. The app checks each answer again and keeps only words that differ by
-diacritics alone. Thinking output (`<think>…</think>`) is removed, and the request asks
-Qwen-style templates not to think (`chat_template_kwargs`).
+With `VRTTI_MODEL_URL` set, the server offers "Add diacritics (vllm)" and "Ask model (vllm)"
+to the app. For diacritics, each paragraph makes one chat request with temperature 0 and a
+fixed Czech instruction in `Vrtti.Server/Model.cs`: add the missing diacritics and change
+nothing else. The app sends up to 16 paragraphs at the same time, vLLM batches them, and
+the app keeps only words that differ by diacritics alone. For "Ask model (vllm)",
+`POST /api/model/prompt` forwards the user's custom instruction in the system prompt and the
+selected text (or whole note) in the user message. Thinking output (`<think>…</think>`) is
+removed, and both requests ask Qwen-style templates not to think (`chat_template_kwargs`).
 
 The server checks the model at its start and writes the result to the log, so
 `docker logs vrtti-server` shows a wrong `VRTTI_MODEL_URL` or `VRTTI_MODEL_NAME` right

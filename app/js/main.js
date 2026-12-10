@@ -79,6 +79,7 @@ import { mountWordWrap } from "./ui/wordwrap.js";
 import { mountNewButton } from "./ui/newbutton.js";
 import { mountThumb } from "./ui/thumb.js";
 import { showHistory } from "./ui/history.js";
+import { showModelPrompt } from "./ui/modelprompt.js";
 import { mountPin } from "./ui/pin.js";
 import { fileNames, writeFiles } from "./model/backup.js";
 import { openDirectoryPicker } from "./storage/fsa.js";
@@ -482,6 +483,70 @@ async function start() {
     id: "diacritics.model",
     title: "Add diacritics (vllm)",
     run: (id) => runDiacritics(id, true),
+  });
+  register({
+    id: "model.ask",
+    title: "Ask model (vllm)…",
+    run: async (id) => {
+      if (!sync?.hasModel && !(await sync?.probeModel())) {
+        statusbar.notice(sync?.isConfigured ? "the sync server has no model" : "no sync server is set");
+        return;
+      }
+      const target = id ?? store.activeId;
+      const record = target ? store.get(target) : undefined;
+      if (!target || !record) return;
+      const wasActive = target === store.activeId;
+      if (record.enc && !keyring.isUnlocked && !(await run("crypto.unlock"))) return;
+      if (record.pin && !(await pin.allow("Ask model needs the PIN"))) return;
+      if (target !== store.activeId) {
+        // buffer.reopen handles all three cases: activates an open tab of this
+        // window, brings a foreign owner window forward without stealing its
+        // tab, or reopens a closed note from Recent / a space drawer.
+        await run("buffer.reopen", target);
+        if (store.activeId !== target) return;
+      } else if (editor.view.state.readOnly) {
+        store.activate(target);
+      }
+      const view = editor.view;
+      if (view.state.readOnly) await editor.awaitDecode();
+      if (store.activeId !== target || view.state.readOnly) {
+        statusbar.notice("the note is not open for editing");
+        return;
+      }
+      const name = keyring.deviceName;
+      const device = name && name !== "this device" ? name : "device " + (await deviceId()).slice(0, 8);
+      await showModelPrompt({
+        view,
+        modelName: sync.modelState?.name ?? "",
+        serverHadModel: sync.hasModel,
+        // Triggering from a background note's row menu defaults to Whole note
+        // even if its parked editor state still held an old selection.
+        preferWholeNote: !wasActive,
+        ask: (prompt, text, signal) =>
+          sync.askModel(prompt, text, { device, run: crypto.randomUUID().slice(0, 4) }, signal),
+        openNewNote: async (content) => {
+          run("settings.close");
+          run("sidebar.autoclose");
+          // store.create() honors Space Windows and the device's New notes
+          // space setting so the new note seals for the expected space.
+          const created = await store.create();
+          sidebar?.unhideFor(created);
+          if (store.activeId === created.id && !view.state.readOnly) {
+            view.dispatch({
+              changes: { from: 0, to: view.state.doc.length, insert: content },
+            });
+            await store.saveNow(created.id);
+          }
+          statusbar.notice("opened as new note");
+        },
+        onApplied: (message) => {
+          run("settings.close");
+          run("sidebar.autoclose");
+          statusbar.notice(message);
+        },
+        stillHere: () => store.activeId === target,
+      });
+    },
   });
   register({
     id: "syntax.set",
@@ -1184,46 +1249,57 @@ async function start() {
       }
     },
   });
+  /** @type {Promise<boolean> | null} */
+  let unlockingKeyring = null;
   register({
     id: "crypto.unlock",
     title: "Unlock",
     // Resolves true when the identity is in memory afterwards, so a caller that
-    // hit a locked document can simply retry its own work.
-    run: async () => {
-      if (!keyring.isSetUp) return false;
-      if (keyring.isUnlocked) return true;
-      // The one-time question of the upgrade (§27): a device from before
-      // asks its old passphrase once, and without the switch never again.
-      const upgrade = keyring.needsUpgrade;
-      let message = upgrade ? "vrtti changed how devices keep their keys. Type your passphrase one more time." : "";
-      for (let attempt = 0; attempt < UNLOCK_ATTEMPTS; attempt++) {
-        const passphrase = await askPassphrase({ title: "Unlock", message });
-        if (passphrase === null) return false;
-        const busy = showBusy("Unlocking…");
+    // hit a locked document can simply retry its own work. Deduplicated so
+    // concurrent callers never stack two passphrase dialogs.
+    run: () => {
+      if (!keyring.isSetUp) return Promise.resolve(false);
+      if (keyring.isUnlocked) return Promise.resolve(true);
+      if (unlockingKeyring) return unlockingKeyring;
+      unlockingKeyring = (async () => {
         try {
-          await keyring.unlock(passphrase);
-          return true;
-        } catch (err) {
-          console.log("[vrtti] unlock failed", err);
-          // typage reports a wrong passphrase and a corrupt blob with the same
-          // error, and the user can only act on the first, so say that. Any
-          // other error is not about the passphrase: say what it is, or the
-          // user types a right passphrase again and again.
-          if (/** @type {any} */ (err)?.name !== "WrongPassphraseError") {
-            busy.close();
-            await showNote({
-              title: "Unlock failed",
-              text: "The passphrase was right, but this browser refused a later step: " + String(/** @type {any} */ (err)?.message ?? err),
-            });
-            return false;
+          // The one-time question of the upgrade (§27): a device from before
+          // asks its old passphrase once, and without the switch never again.
+          const upgrade = keyring.needsUpgrade;
+          let message = upgrade ? "vrtti changed how devices keep their keys. Type your passphrase one more time." : "";
+          for (let attempt = 0; attempt < UNLOCK_ATTEMPTS; attempt++) {
+            const passphrase = await askPassphrase({ title: "Unlock", message });
+            if (passphrase === null) return false;
+            const busy = showBusy("Unlocking…");
+            try {
+              await keyring.unlock(passphrase);
+              return true;
+            } catch (err) {
+              console.log("[vrtti] unlock failed", err);
+              // typage reports a wrong passphrase and a corrupt blob with the same
+              // error, and the user can only act on the first, so say that. Any
+              // other error is not about the passphrase: say what it is, or the
+              // user types a right passphrase again and again.
+              if (/** @type {any} */ (err)?.name !== "WrongPassphraseError") {
+                busy.close();
+                await showNote({
+                  title: "Unlock failed",
+                  text: "The passphrase was right, but this browser refused a later step: " + String(/** @type {any} */ (err)?.message ?? err),
+                });
+                return false;
+              }
+              message = "Wrong passphrase. Try again.";
+            } finally {
+              busy.close();
+            }
           }
-          message = "Wrong passphrase. Try again.";
+          statusbar.notice("still locked");
+          return false;
         } finally {
-          busy.close();
+          unlockingKeyring = null;
         }
-      }
-      statusbar.notice("still locked");
-      return false;
+      })();
+      return unlockingKeyring;
     },
   });
   register({

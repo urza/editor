@@ -135,10 +135,11 @@ Backend: ASP.NET Core minimal API plus SQLite. Endpoints:
 - purge revisions of one doc (needed when a doc converts to encrypted, section 5)
 
 The server is content-agnostic: opaque content plus metadata. It never inspects text.
-One exception since 2026-11-20, on the user's command only: "Add diacritics (vllm)"
-passes paragraphs through `POST /api/model/diacritics` to the user's language model
-(§11, "Czech and English in one note"). No text of it is stored or logged; the log
-names the device, the paragraph number and the outcome (server/README.md, "Language model").
+Two user-triggered exceptions relay text to the user's own language model when
+`VRTTI_MODEL_URL` is configured: "Add diacritics (vllm)" (`POST /api/model/diacritics`,
+§11) and "Ask model (vllm)" (`POST /api/model/prompt`). No text, prompt, or answer is
+stored or logged; the log names the device, character counts, and outcome only
+(server/README.md, "Language model").
 
 ### What syncs
 
