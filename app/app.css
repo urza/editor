@@ -509,14 +509,7 @@ body {
   color: var(--st-gutter-fg);
 }
 
-#new-space-label {
-  color: color-mix(in srgb, var(--new-space-color, var(--st-caret)) 80%, var(--st-sidebar-label));
-}
-
-#new-buffer:hover #new-space-label {
-  color: var(--new-space-color, var(--st-caret));
-}
-
+#new-buffer:hover .new-btn-label,
 #new-local-buffer:hover .new-btn-label {
   color: var(--st-sidebar-label);
 }
