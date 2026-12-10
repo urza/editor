@@ -178,7 +178,9 @@ export function mountSidebar(store, folders, sync, workspaces) {
   }).observe(app, { attributes: true, attributeFilter: ["class"] });
 
   const newButton = /** @type {HTMLElement} */ (document.getElementById("new-buffer"));
+  const newLocalButton = /** @type {HTMLElement} */ (document.getElementById("new-local-buffer"));
   newButton.addEventListener("click", () => open(() => run("buffer.new")));
+  newLocalButton.addEventListener("click", () => open(() => run("buffer.newLocal")));
 
   // Pinned outside the scroller inside #bottom-bar by app.css, so a long
   // buffer list never hides it (architecture.md §9, §28). Desktop only; phone
@@ -1708,7 +1710,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
     const isPhone = phoneMode();
     const wsSpace = ownSpace();
 
-    // Space Window banner and button adaptation (§28).
+    // Space Window banner and header "+" adaptation (§27, §28).
     if (wsSpace && !isPhone) {
       spaceBanner.hidden = false;
       spaceBannerName.textContent = wsSpace;
@@ -1716,12 +1718,27 @@ export function mountSidebar(store, folders, sync, workspaces) {
       if (color) spaceBanner.style.setProperty("--space-win-color", color);
       else spaceBanner.style.removeProperty("--space-win-color");
       actView.hidden = true;
-      newButton.title = "New note in " + wsSpace + " (Alt+N)";
     } else {
       spaceBanner.hidden = true;
       actView.hidden = false;
-      newButton.title = "New buffer (Alt+N)";
     }
+
+    // Mirror store.create(): a Space Window targets its own space, other
+    // windows follow New notes while sync is active. Whenever #new-buffer
+    // targets a space, frame it in that space's color and show the 1/3
+    // #new-local-buffer beside it so a local note stays one click away.
+    const targetSpace =
+      wsSpace && sync?.isMine(wsSpace)
+        ? wsSpace
+        : sync?.syncDefaultOn()
+          ? sync.defaultSpace()
+          : null;
+    const targetColor = (targetSpace && sync?.colorOf(targetSpace)) || "";
+    newButton.classList.toggle("has-space", Boolean(targetSpace));
+    if (targetColor) newButton.style.setProperty("--new-space-color", targetColor);
+    else newButton.style.removeProperty("--new-space-color");
+    newButton.title = targetSpace ? "New note in " + targetSpace + " (Alt+N)" : "New buffer (Alt+N)";
+    newLocalButton.hidden = !targetSpace;
 
     // Open list + desktop View space filter.
     const allOpen = store.openBuffers();

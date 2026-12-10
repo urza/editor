@@ -1606,6 +1606,9 @@ export function createSyncClient({ store, keyring }) {
     // replaced the stopped one, or resume() took it.
     if (next) await deleteSetting(STOPPED_KEY);
     post("setting", { key: CONFIG_KEY });
+    // post("setting") reaches other windows only; emit here so this window's
+    // sidebar updates its space-dependent header controls right away.
+    events.dispatchEvent(new CustomEvent("spaces"));
     // Only a device token answers /api/model (§27); probeModel checks it.
     void probeModel();
   }
@@ -1745,6 +1748,9 @@ export function createSyncClient({ store, keyring }) {
     const stored = (await getSetting(NEW_NOTES_KEY)) ?? {};
     await putSetting(NEW_NOTES_KEY, { ...stored, space });
     post("setting", { key: NEW_NOTES_KEY });
+    // post("setting") reaches other windows only; emit here so this window's
+    // sidebar updates #new-buffer and #new-local-buffer right away.
+    events.dispatchEvent(new CustomEvent("spaces"));
     return true;
   }
 

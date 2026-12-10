@@ -269,6 +269,15 @@ async function start() {
     },
   });
   register({
+    id: "buffer.newLocal",
+    title: "New local buffer",
+    run: async () => {
+      const record = await store.create({ local: true });
+      sidebar?.unhideFor(record);
+      return record;
+    },
+  });
+  register({
     id: "buffer.close",
     title: "Close buffer",
     keys: "Alt+KeyW",

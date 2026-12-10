@@ -72,18 +72,26 @@ function keyboardOpen() {
 }
 
 export function mountNewButton() {
+  const sidebarTop = /** @type {HTMLElement} */ (document.getElementById("sidebar-top"));
   const sidebarButton = /** @type {HTMLElement} */ (document.getElementById("new-buffer"));
   const fab = /** @type {HTMLElement} */ (document.getElementById("new-fab"));
 
+  const applySidebar = () => {
+    sidebarButton.hidden = !sidebarShown;
+    // Hides #new-local-buffer through app.css without touching its .hidden,
+    // which ui/sidebar.js uses for whether #new-buffer targets a space.
+    sidebarTop.classList.toggle("no-new", !sidebarShown);
+  };
+
   sidebarShown = loadSidebarShown();
-  sidebarButton.hidden = !sidebarShown;
+  applySidebar();
 
   register({
     id: "view.sidebarNewButton",
     title: "Toggle the + button in the sidebar",
     run: () => {
       sidebarShown = !sidebarShown;
-      sidebarButton.hidden = !sidebarShown;
+      applySidebar();
       saveSidebarShown(sidebarShown);
       return sidebarShown;
     },

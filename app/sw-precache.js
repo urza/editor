@@ -1,5 +1,5 @@
 self.__PRECACHE = {
-  "version": "5f583e7a5bde",
+  "version": "2ad003657779",
   "spellVersion": "473062271b5f",
   "app": [
     "./",
