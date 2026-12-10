@@ -296,12 +296,29 @@ export function createSyncClient({ store, keyring }) {
   });
 
   /**
+   * Combine two AbortSignals where AbortSignal.any is missing (Safari before 17.4).
+   * @param {AbortSignal} a @param {AbortSignal} b
+   */
+  function mergeSignals(a, b) {
+    if (typeof AbortSignal.any === "function") return AbortSignal.any([a, b]);
+    const controller = new AbortController();
+    for (const s of [a, b]) {
+      if (s.aborted) {
+        controller.abort(s.reason);
+        break;
+      }
+      s.addEventListener("abort", () => controller.abort(s.reason), { once: true });
+    }
+    return controller.signal;
+  }
+
+  /**
    * @param {string} path
-   * @param {{method?: string, body?: any, headers?: Record<string, string>, url?: string, token?: string | null, limit?: number}} [opts]
+   * @param {{method?: string, body?: any, headers?: Record<string, string>, url?: string, token?: string | null, limit?: number, signal?: AbortSignal}} [opts]
    *   `url` and `token` for a request outside the stored config: a
    *   registration or a join, before there is a device token. `token: null`
    *   sends none. `limit`: how long to wait for the answer, in ms;
-   *   LIMITS.request when not given.
+   *   LIMITS.request when not given. `signal`: optional caller abort signal.
    * @returns {Promise<Response>}
    */
   function request(path, opts = {}) {
@@ -311,6 +328,7 @@ export function createSyncClient({ store, keyring }) {
     /** @type {Record<string, string>} */
     const headers = { "Content-Type": "application/json" };
     if (token) headers.Authorization = "Bearer " + token;
+    const timeoutSignal = limitSignal(opts.limit ?? LIMITS.request);
     return fetch(url + path, {
       method: opts.method ?? "GET",
       headers: { ...headers, ...opts.headers },
@@ -325,7 +343,7 @@ export function createSyncClient({ store, keyring }) {
       // later call then only set `queued` (architecture.md §30). The abort is
       // an error like a dropped connection, and the next poll asks again.
       // The signal also ends a body read that stops halfway.
-      signal: limitSignal(opts.limit ?? LIMITS.request),
+      signal: opts.signal ? mergeSignals(timeoutSignal, opts.signal) : timeoutSignal,
     });
   }
 
@@ -1872,8 +1890,16 @@ export function createSyncClient({ store, keyring }) {
         return model;
       }
     }
+    const changed =
+      model !== has ||
+      modelState?.name !== state?.name ||
+      modelState?.state !== state?.state ||
+      modelState?.why !== state?.why;
     model = has;
     modelState = state;
+    // The status bar mounts before startup's probeModel() settles; notify it so
+    // the vllm button appears or hides without waiting for a reload.
+    if (changed) events.dispatchEvent(new CustomEvent("model"));
     return model;
   }
 
@@ -1903,6 +1929,38 @@ export function createSyncClient({ store, keyring }) {
       limit: LIMITS.model,
     });
     if (!res.ok) throw httpError(res);
+    return (await res.json()).text;
+  }
+
+  /**
+   * One custom prompt on a selection or whole note, through the server.
+   * @param {string} prompt
+   * @param {string} text
+   * @param {{device: string, run: string}} [caller]
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<string>}
+   */
+  async function askModel(prompt, text, caller, signal) {
+    const headers =
+      caller && modelState
+        ? { "X-Vrtti-Device": encodeURIComponent(caller.device), "X-Vrtti-Run": caller.run }
+        : undefined;
+    const res = await request("/api/model/prompt", {
+      method: "POST",
+      body: { prompt, text },
+      headers,
+      limit: LIMITS.model,
+      signal,
+    });
+    if (!res.ok) {
+      let detail = "";
+      try {
+        detail = (await res.json())?.error ?? "";
+      } catch {}
+      const err = /** @type {SyncError & { detail?: string }} */ (httpError(res));
+      if (detail) err.detail = detail;
+      throw err;
+    }
     return (await res.json()).text;
   }
 
@@ -2050,7 +2108,7 @@ export function createSyncClient({ store, keyring }) {
     get needsUpgrade() {
       return needsUpgrade();
     },
-    // Whether the server has a model for "Add diacritics (vllm)".
+    // Whether the server has a model for "Add diacritics (vllm)" and "Ask model (vllm)".
     get hasModel() {
       return model;
     },
@@ -2058,6 +2116,7 @@ export function createSyncClient({ store, keyring }) {
       return modelState;
     },
     addDiacritics,
+    askModel,
     probeModel,
     get config() {
       return config ?? { url: "", token: "" };

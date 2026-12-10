@@ -55,6 +55,7 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
     cs: /** @type {HTMLElement} */ (document.getElementById("status-cs")),
     en: /** @type {HTMLElement} */ (document.getElementById("status-en")),
   };
+  const statusModel = /** @type {HTMLElement} */ (document.getElementById("status-model"));
   const statusZoom = /** @type {HTMLElement} */ (document.getElementById("status-zoom"));
   // Phone mode hides the status bar, so a notice goes here too (app.css
   // shows it in phone mode only).
@@ -306,6 +307,28 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
     renderState();
   }
 
+  // ---- Ask model (vllm) -----------------------------------------------------
+
+  function renderModel() {
+    const editable = Boolean(store.activeId) && !view.state.readOnly;
+    statusModel.hidden = !editable || !sync?.hasModel;
+    if (!statusModel.hidden) {
+      const sel = view.state.selection;
+      const singleSel = sel.ranges.length === 1 && !sel.main.empty;
+      statusModel.title = singleSel
+        ? "Ask model (vllm) · selection"
+        : "Ask model (vllm)";
+    }
+  }
+
+  statusModel.addEventListener("click", () => run("model.ask"));
+  sync?.events.addEventListener("model", renderModel);
+  sync?.events.addEventListener("status", renderModel);
+  editorEvents.addEventListener("update", renderModel);
+  for (const type of ["active", "lock", "unlock"]) {
+    store.events.addEventListener(type, () => queueMicrotask(renderModel));
+  }
+
   // ---- Zoom -----------------------------------------------------------------
 
   function renderZoom() {
@@ -327,6 +350,7 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
   renderPos();
   renderSpell();
   renderState();
+  renderModel();
   renderZoom();
   return { notice, endNotice };
 }

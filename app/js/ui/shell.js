@@ -192,8 +192,10 @@ export function mountShell() {
 
   window.addEventListener("keydown", (event) => {
     // Escape closes the drawer only. On a wide screen it belongs to the editor
-    // and to the settings panel, which both have their own bindings.
-    if (event.key !== "Escape" || !open || !narrow()) return;
+    // and to the settings panel, which both have their own bindings. A modal
+    // dialog or popup menu sits above the drawer and owns Escape first.
+    if (event.key !== "Escape" || !open || !narrow() || event.defaultPrevented) return;
+    if (document.querySelector("dialog[open], .menu")) return;
     event.preventDefault();
     set(false);
   });

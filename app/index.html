@@ -256,6 +256,7 @@
 <link rel="modulepreload" href="./js/ui/newbutton.js">
 <link rel="modulepreload" href="./js/ui/thumb.js">
 <link rel="modulepreload" href="./js/ui/history.js">
+<link rel="modulepreload" href="./js/ui/modelprompt.js">
 <link rel="modulepreload" href="./js/ui/pin.js">
 <link rel="modulepreload" href="./js/model/backup.js">
 <link rel="modulepreload" href="./js/editor/lang.js">
@@ -572,6 +573,10 @@
     <span id="status-device" hidden></span>
     <!-- "Line 12, Column 8 · 214 words", from ui/statusbar.js. -->
     <span id="status-pos"></span>
+    <!-- Ask model (vllm), text-only button before zoom (ui/statusbar.js).
+         Hidden here and shown while the sync server has a model and an
+         editable note is open; phone mode hides the whole #statusbar. -->
+    <button id="status-model" class="icon-button" type="button" hidden>vllm</button>
     <!-- Note zoom (ui/zoom.js). Hidden here and shown by ui/statusbar.js
          while a note is open, so no empty button shows before boot. -->
     <button id="status-zoom" class="icon-button" type="button" hidden></button>

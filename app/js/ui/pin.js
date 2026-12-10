@@ -112,6 +112,8 @@ function askDigits(opts) {
 export function mountPin({ store, notice }) {
   let open = false;
   let lastVisibleAt = Date.now();
+  /** @type {Promise<boolean> | null} */
+  let unlocking = null;
 
   /** @param {boolean} broadcast */
   function lock(broadcast) {
@@ -204,17 +206,35 @@ export function mountPin({ store, notice }) {
     return false;
   }
 
+  /**
+   * Deduplicate concurrent PIN prompts (e.g. editor activation reacting to a
+   * keyring unlock while a command's own `allow()` is running) so two PIN
+   * dialogs never stack on screen.
+   * @param {string} title
+   */
+  function requestOpen(title) {
+    if (open) return Promise.resolve(true);
+    if (unlocking) return unlocking;
+    unlocking = (async () => {
+      try {
+        if (!(await check(title))) return false;
+        unlockHere();
+        post("pin-open", {});
+        return true;
+      } finally {
+        unlocking = null;
+      }
+    })();
+    return unlocking;
+  }
+
   return {
     get isOpen() {
       return open;
     },
     /** The pad for the locked notes. True when they are open afterwards. */
-    async unlock() {
-      if (open) return true;
-      if (!(await check("Locked note"))) return false;
-      unlockHere();
-      post("pin-open", {});
-      return true;
+    unlock() {
+      return requestOpen("Locked note");
     },
     /** "Lock with PIN": a device without a PIN chooses one first. @param {string} id */
     async lockNote(id) {
@@ -228,13 +248,9 @@ export function mountPin({ store, notice }) {
       await store.setPin(id, false);
       return true;
     },
-    /** For "Copy text", "History…" and a backup: the PIN when the note or the device has one. */
-    async allow(/** @type {string} */ title) {
-      if (open) return true;
-      if (!(await check(title))) return false;
-      unlockHere();
-      post("pin-open", {});
-      return true;
+    /** For "Copy text", "History…", "Ask model" and a backup: the PIN when the note or the device has one. */
+    allow(/** @type {string} */ title) {
+      return requestOpen(title);
     },
   };
 }

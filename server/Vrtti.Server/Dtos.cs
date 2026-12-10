@@ -123,3 +123,9 @@ public record DiacriticsRequest(string? Text);
 
 /// <summary>The paragraph as the model returned it. The client checks it again.</summary>
 public record DiacriticsResponse(string Text);
+
+/// <summary>Body of <c>POST /api/model/prompt</c>: the user's instruction and the note text.</summary>
+public record PromptRequest(string? Prompt, string? Text);
+
+/// <summary>The model's answer to <c>POST /api/model/prompt</c>.</summary>
+public record PromptResponse(string Text);

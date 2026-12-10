@@ -545,6 +545,11 @@ export function mountSidebar(store, folders, sync, workspaces) {
         icon: "diacritics",
         act: () => run("diacritics.model", record.id),
       });
+      items.push({
+        label: "Ask model (vllm)…",
+        icon: "model",
+        act: () => run("model.ask", record.id),
+      });
     }
 
     items.push({ separator: true });

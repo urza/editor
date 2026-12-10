@@ -575,6 +575,11 @@ export function mountEditor(host, store) {
   // starting a second decode of the same document.
   /** @type {string | null} */
   let decodingId = null;
+  // Settles after an in-flight decode/file-read swaps its state onto `view`, so
+  // commands that activate a buffer can await readiness without starting a
+  // second concurrent `store.textOf()` read.
+  /** @type {Promise<void>} */
+  let decodingDone = Promise.resolve();
   // Bumped on every lock. A decode that was already in flight when the user
   // locked must not cache the plaintext state it is about to resolve with.
   let generation = 0;
@@ -685,7 +690,7 @@ export function mountEditor(host, store) {
     placeholderId = id;
     decodingId = id;
     const gen = generation;
-    text.then(
+    decodingDone = text.then(
       (decoded) => {
         if (decodingId === id) decodingId = null;
         if (gen !== generation) return; // locked while this decode ran
@@ -696,6 +701,9 @@ export function mountEditor(host, store) {
         if (id !== store.activeId || placeholderId !== id) return;
         placeholderId = null;
         view.setState(state);
+        // view.setState runs no CodeMirror update listener; notify the status
+        // bar so position and readOnly-gated buttons repaint after the decode.
+        editorEvents.dispatchEvent(new CustomEvent("update"));
         restoreScroll(id);
         notifyPlainIfActive(id);
         if (!phoneListOpen()) view.focus();
@@ -931,5 +939,5 @@ export function mountEditor(host, store) {
     }
   }
 
-  return { view, states, reveal, setWordWrap };
+  return { view, states, reveal, setWordWrap, awaitDecode: () => decodingDone };
 }
