@@ -2054,17 +2054,21 @@ export function createDocStore({
     if (stored) await putHandle({ ...stored, handle, name: next });
   }
 
-  async function create() {
+  /** @param {{local?: boolean}} [opts] */
+  async function create({ local = false } = {}) {
     const record = newBufferRecord();
     // Inside a Space Window, new notes go to that window's space (overriding
     // the device's New notes setting, §28). Elsewhere, follow New notes.
+    // `local` forces a device-only note (#new-local-buffer) without changing
+    // the setting.
     // rev 0 means "never pushed", and dirty gets it into the first push, which
     // attaches it with baseRev null (architecture.md §13.6). Encrypted from
     // the start, also while empty (§27). No space, or a device with a
     // passphrase still locked: a local note, which the user can sync later.
     const wsSpace = workspaces.current().space;
-    const space =
-      wsSpace && spaces.modeOf(wsSpace) !== undefined
+    const space = local
+      ? null
+      : wsSpace && spaces.modeOf(wsSpace) !== undefined
         ? keyring.isUnlocked
           ? wsSpace
           : null
