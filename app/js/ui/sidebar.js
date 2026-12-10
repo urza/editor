@@ -178,6 +178,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
   }).observe(app, { attributes: true, attributeFilter: ["class"] });
 
   const newButton = /** @type {HTMLElement} */ (document.getElementById("new-buffer"));
+  const newSpaceLabel = /** @type {HTMLElement} */ (document.getElementById("new-space-label"));
   const newLocalButton = /** @type {HTMLElement} */ (document.getElementById("new-local-buffer"));
   newButton.addEventListener("click", () => open(() => run("buffer.new")));
   newLocalButton.addEventListener("click", () => open(() => run("buffer.newLocal")));
@@ -1737,6 +1738,8 @@ export function mountSidebar(store, folders, sync, workspaces) {
     newButton.classList.toggle("has-space", Boolean(targetSpace));
     if (targetColor) newButton.style.setProperty("--new-space-color", targetColor);
     else newButton.style.removeProperty("--new-space-color");
+    newSpaceLabel.textContent = targetSpace ?? "";
+    newSpaceLabel.hidden = !targetSpace;
     newButton.title = targetSpace ? "New note in " + targetSpace + " (Alt+N)" : "New buffer (Alt+N)";
     newLocalButton.hidden = !targetSpace;
 
