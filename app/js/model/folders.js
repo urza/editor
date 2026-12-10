@@ -420,15 +420,19 @@ export function createFolderStore({ workspaces, openWindow }) {
   }
 
   async function load() {
-    for (const stored of await getAllHandles()) {
-      if (stored.kind !== "directory") continue;
-      folders.set(stored.id, stored);
-      // Nothing prompts here: that needs a user gesture. The section renders
-      // with a reconnect marker and lists nothing until the click arrives.
-      if ((await permissionState(stored.handle)) !== "granted") {
-        needsPermission.add(stored.id);
-      }
-    }
+    const dirHandles = (await getAllHandles()).filter((stored) => stored.kind === "directory");
+    for (const stored of dirHandles) folders.set(stored.id, stored);
+    // Nothing prompts here: that needs a user gesture. The section renders
+    // with a reconnect marker and lists nothing until the click arrives.
+    // Asked in parallel so silent browser handles cost one LIMITS.query in
+    // total instead of one per folder, staying under the 10 s start watch (§30).
+    await Promise.all(
+      dirHandles.map(async (stored) => {
+        if ((await permissionState(stored.handle)) !== "granted") {
+          needsPermission.add(stored.id);
+        }
+      })
+    );
   }
 
   // Separate from load(), like the doc store: the sidebar mounts between the

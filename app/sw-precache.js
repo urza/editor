@@ -1,5 +1,5 @@
 self.__PRECACHE = {
-  "version": "ec3185b5dfcb",
+  "version": "963e024954cf",
   "spellVersion": "473062271b5f",
   "app": [
     "./",
@@ -42,6 +42,7 @@ self.__PRECACHE = {
     "./js/model/log.js",
     "./js/model/preview.js",
     "./js/model/spellsettings.js",
+    "./js/model/timelimit.js",
     "./js/model/workspace.js",
     "./js/storage/fsa.js",
     "./js/storage/idb.js",
