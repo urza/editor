@@ -180,7 +180,8 @@ api.MapGet("/status", async (HttpContext context, Db db, DiacriticsModel model, 
     }
     catch (Exception e)
     {
-        database = new DatabaseDiagnostic(false, 0, 0, 0, $"{e.GetType().Name}: {e.Message}");
+        app.Logger.LogError(e, "status database check failed");
+        database = new DatabaseDiagnostic(false, 0, 0, 0, $"{e.GetType().Name}: database check failed");
     }
 
     var vllm = await model.Diagnose();

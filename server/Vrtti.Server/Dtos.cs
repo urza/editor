@@ -149,14 +149,16 @@ public record DatabaseDiagnostic(
     long LastSeq,
     string? Error);
 
-/// <summary>Configuration and live reachability of the optional vLLM endpoint (<c>GET /api/status</c>).</summary>
+/// <summary>
+/// Configuration and live reachability of the optional vLLM endpoint (<c>GET /api/status</c>).
+/// Never includes <c>VRTTI_MODEL_URL</c>, its host/IP, or <c>VRTTI_MODEL_KEY</c>.
+/// </summary>
 public record VllmDiagnostic(
     bool Configured,
     bool Reachable,
     bool Ready,
     string State,
-    string? Url,
-    string? ModelsUrl,
+    bool UrlConfigured,
     string Model,
     bool ModelNameConfigured,
     bool ApiKeyConfigured,

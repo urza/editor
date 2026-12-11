@@ -125,7 +125,7 @@ token) and `POST /api/joins/redeem` (no token). Request bodies are limited to 10
 | -------- | --------------------------------- | ----------------------------------------------------- |
 | `GET`    | `/api/health`                     | `{ ok: true }`. No token needed.                      |
 | `GET`    | `/api/version`                    | `{ build: 202610171403 }`. The UTC minute of the build, `yyyyMMddHHmm`. No token needed. Compare it with your last build to see that a deploy took. |
-| `GET`    | `/api/status`                     | Pretty-printed diagnostic JSON (`ok`, `build`, `serverTime`, `startedAt`, `uptimeSeconds`, `corsOrigins`, `database`, `vllm`). No token needed, and never exposes tokens, API keys, ids, space names or note text. |
+| `GET`    | `/api/status`                     | Pretty-printed diagnostic JSON (`ok`, `build`, `serverTime`, `startedAt`, `uptimeSeconds`, `corsOrigins`, `database`, `vllm`). No token needed, and never exposes tokens, API keys, the vLLM URL or IP, ids, space names or note text. |
 | `POST`   | `/api/devices`                    | Server token. `{ id, tokenHash }`, 201. 409 when the id or hash is taken. 403 with a device token. |
 | `POST`   | `/api/devices/successor`          | `{ id, tokenHash }`, 201. Registers the successor of the caller, at most one. 409 on a second one. |
 | `GET`    | `/api/changes?since=&limit=&spaces=` | `{ changes, next, more }`. See Changes.            |
@@ -199,9 +199,9 @@ after `docker run`. The check asks vLLM for `GET /v1/models` (3-second timeout) 
 looks for the name. `GET /api/model` (device token) and `GET /api/status` (no token, open
 in a browser tab or `curl`) run the same check live, at most once per 30 seconds, and the
 app shows the result in Settings › Sync › vLLM model. `/api/status` also reports whether
-`VRTTI_MODEL_URL`, `VRTTI_MODEL_NAME` and `VRTTI_MODEL_KEY` are set, the exact `/models`
-URL, HTTP status, latency, served model list, error reason and a fix hint. The log gets a
-new line when the result changes.
+`VRTTI_MODEL_URL`, `VRTTI_MODEL_NAME` and `VRTTI_MODEL_KEY` are set (without exposing the
+vLLM URL, IP or key), HTTP status, latency, served model list, error reason and a fix
+hint. The log gets a new line when the result changes.
 
 ```
 2026-11-20 12:03:07 info: Vrtti.Server.DiacriticsModel[0] model check: http://10.0.0.5:8000/v1/ answers, "Qwen3-8B" is served (12 ms)

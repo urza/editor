@@ -225,16 +225,16 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
             catch (Exception e) when (e is HttpRequestException or OperationCanceledException
                                           or JsonException or KeyNotFoundException or InvalidOperationException)
             {
-                // HttpRequestException.Message includes "(host:port)", whereas its SocketException
-                // InnerException omits the target address.
-                var why = e switch
+                // Use InnerException.Message and ScrubEndpoint: HttpRequestException.Message
+                // appends "(host:port)", which would leak the private vLLM IP or hostname on
+                // the unauthenticated GET /api/status endpoint.
+                var rawWhy = e switch
                 {
                     OperationCanceledException => $"no answer in {CheckTimeout.TotalSeconds:0} s",
                     JsonException when httpStatus is not null => $"HTTP {httpStatus} body is not valid JSON",
-                    HttpRequestException => $"HttpRequestException: {e.Message}",
                     _ => $"{e.GetType().Name}: {e.InnerException?.Message ?? e.Message}",
                 };
-                result = new ModelCheck("not answering", [], why, httpStatus, watch.ElapsedMilliseconds, DateTime.UtcNow);
+                result = new ModelCheck("not answering", [], ScrubEndpoint(rawWhy), httpStatus, watch.ElapsedMilliseconds, DateTime.UtcNow);
             }
 
             var previous = cache.Last;
@@ -255,7 +255,7 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
     /// <summary>
     /// Builds the public <c>vllm</c> block of <c>GET /api/status</c>: whether a model is
     /// configured, whether vLLM answers, and what to change when something fails. Never
-    /// exposes <c>VRTTI_MODEL_KEY</c> or credentials embedded in a URL.
+    /// exposes <c>VRTTI_MODEL_URL</c> (its IP, host, or port) or <c>VRTTI_MODEL_KEY</c>.
     /// </summary>
     public async Task<VllmDiagnostic> Diagnose()
     {
@@ -268,8 +268,7 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
                     Reachable: false,
                     Ready: false,
                     State: "invalid url",
-                    Url: settings.RawUrl,
-                    ModelsUrl: null,
+                    UrlConfigured: true,
                     Model: settings.Name,
                     ModelNameConfigured: settings.NameConfigured,
                     ApiKeyConfigured: settings.HasKey,
@@ -279,20 +278,19 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
                     CheckedAt: null,
                     Cached: false,
                     Error: configError,
-                    Hint: "Set VRTTI_MODEL_URL to a full http:// or https:// URL without quotes, for example http://10.0.0.5:8000/v1.");
+                    Hint: "Set VRTTI_MODEL_URL to a full http:// or https:// URL without quotes, for example http://<vllm-host>:8000/v1.");
             }
 
             var missingHint = settings.NameConfigured || settings.HasKey
-                ? "VRTTI_MODEL_NAME or VRTTI_MODEL_KEY is set, while VRTTI_MODEL_URL is missing. Add -e VRTTI_MODEL_URL=http://<host>:8000/v1."
-                : "Pass -e VRTTI_MODEL_URL=http://<host>:8000/v1 and -e VRTTI_MODEL_NAME=<model> to the sync server.";
+                ? "VRTTI_MODEL_NAME or VRTTI_MODEL_KEY is set, while VRTTI_MODEL_URL is missing. Add -e VRTTI_MODEL_URL=http://<vllm-host>:8000/v1."
+                : "Pass -e VRTTI_MODEL_URL=http://<vllm-host>:8000/v1 and -e VRTTI_MODEL_NAME=<model> to the sync server.";
 
             return new VllmDiagnostic(
                 Configured: false,
                 Reachable: false,
                 Ready: false,
                 State: "not configured",
-                Url: null,
-                ModelsUrl: null,
+                UrlConfigured: false,
                 Model: settings.Name,
                 ModelNameConfigured: settings.NameConfigured,
                 ApiKeyConfigured: settings.HasKey,
@@ -309,7 +307,6 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
         var check = await Check();
         var cached = ReferenceEquals(previous, check);
         var displayBase = ModelSettings.StripUserInfo(settings.Url!);
-        var modelsUrl = new Uri(displayBase, "models").ToString();
         var checkedAt = check.At.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
         var (reachable, ready, error, hint) = check.State switch
@@ -327,7 +324,7 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
                     1 => $"Set VRTTI_MODEL_NAME={check.Served[0]} on the sync server.",
                     _ => $"Set VRTTI_MODEL_NAME to one of: {string.Join(", ", check.Served)}.",
                 }),
-            _ => (false, false, check.Why, HintForFailure(displayBase, modelsUrl, check)),
+            _ => (false, false, check.Why, HintForFailure(displayBase, check)),
         };
 
         return new VllmDiagnostic(
@@ -335,8 +332,7 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
             Reachable: reachable,
             Ready: ready,
             State: check.State,
-            Url: displayBase.ToString(),
-            ModelsUrl: modelsUrl,
+            UrlConfigured: true,
             Model: settings.Name,
             ModelNameConfigured: settings.NameConfigured,
             ApiKeyConfigured: settings.HasKey,
@@ -349,7 +345,7 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
             Hint: hint);
     }
 
-    string HintForFailure(Uri displayBase, string modelsUrl, ModelCheck check)
+    string HintForFailure(Uri displayBase, ModelCheck check)
     {
         if (check.HttpStatus is 401 or 403)
         {
@@ -361,26 +357,48 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
         if (check.HttpStatus == 404)
         {
             return !displayBase.AbsolutePath.EndsWith("/v1/", StringComparison.OrdinalIgnoreCase)
-                ? "VRTTI_MODEL_URL should end with /v1 (for example http://10.0.0.5:8000/v1) so the server queries /v1/models."
-                : $"GET {modelsUrl} returned 404. Check that an OpenAI-compatible vLLM server listens at that address.";
+                ? "VRTTI_MODEL_URL does not end with /v1. Append /v1 so the server queries /v1/models."
+                : "GET <VRTTI_MODEL_URL>/models returned 404. Check that an OpenAI-compatible vLLM server listens at VRTTI_MODEL_URL.";
         }
 
         if (check.HttpStatus == 200)
         {
-            return $"GET {modelsUrl} returned HTTP 200 without an OpenAI model list. Check that VRTTI_MODEL_URL points to vLLM's /v1 API and not a web page.";
+            return "GET <VRTTI_MODEL_URL>/models returned HTTP 200 without an OpenAI model list. Check that VRTTI_MODEL_URL points to vLLM's /v1 API and not a web page.";
         }
 
         if (check.HttpStatus is not null)
         {
-            return $"GET {modelsUrl} returned HTTP {check.HttpStatus}. Check vLLM and any reverse proxy in front of it.";
+            return $"GET <VRTTI_MODEL_URL>/models returned HTTP {check.HttpStatus}. Check vLLM and any reverse proxy in front of it.";
         }
 
         if (displayBase.IsLoopback && File.Exists("/.dockerenv"))
         {
-            return "localhost inside Docker points to the sync server container itself. Use the vLLM host IP or host.docker.internal.";
+            return "VRTTI_MODEL_URL points to localhost inside Docker, which is the sync server container itself. Use the vLLM host IP or host.docker.internal.";
         }
 
-        return $"Check that vLLM is running, listening on a non-loopback address, and reachable from the sync server at {modelsUrl}.";
+        return "Check that vLLM is running, listening on a non-loopback address, and reachable from the sync server.";
+    }
+
+    string ScrubEndpoint(string text)
+    {
+        if (settings.Url is { } uri)
+        {
+            var baseStr = ModelSettings.StripUserInfo(uri).ToString();
+            text = text.Replace(baseStr, "<VRTTI_MODEL_URL>/", StringComparison.OrdinalIgnoreCase);
+            text = text.Replace(baseStr.TrimEnd('/'), "<VRTTI_MODEL_URL>", StringComparison.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(uri.Authority))
+            {
+                text = text.Replace($" ({uri.Authority})", "", StringComparison.OrdinalIgnoreCase);
+                text = text.Replace(uri.Authority, "<vllm-host>", StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (!string.IsNullOrEmpty(uri.Host))
+            {
+                text = text.Replace(uri.Host, "<vllm-host>", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        return text;
     }
 
     void LogCheck(ModelCheck check, long ms)
