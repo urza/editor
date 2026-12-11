@@ -226,4 +226,19 @@ public sealed class Db
 
         return cmd;
     }
+
+    /// <summary>Aggregate counts for <c>GET /api/status</c>. Never returns ids, names, or content.</summary>
+    public static DatabaseDiagnostic Diagnose(SqliteConnection conn) => new(
+        Ok: true,
+        Devices: Scalar(conn, "SELECT COUNT(*) FROM devices"),
+        Spaces: Scalar(conn, "SELECT COUNT(DISTINCT space) FROM members"),
+        LastSeq: Scalar(conn, "SELECT COALESCE(MAX(seq), 0) FROM revisions"),
+        Error: null);
+
+    static long Scalar(SqliteConnection conn, string sql)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return (long)cmd.ExecuteScalar()!;
+    }
 }

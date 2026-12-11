@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -77,6 +78,7 @@ app.Use(async (context, next) =>
     var open = !path.StartsWithSegments("/api")
         || path.StartsWithSegments("/api/health")
         || path.StartsWithSegments("/api/version")
+        || path.StartsWithSegments("/api/status")
         // The new device has no token yet; the join code is its proof.
         || (HttpMethods.IsPost(request.Method) && IsExactly(path, "/api/joins/redeem"));
     if (open)
@@ -150,6 +152,53 @@ var build = long.Parse(typeof(Program).Assembly
     .GetCustomAttributes<AssemblyMetadataAttribute>()
     .First(attribute => attribute.Key == "BuildStamp").Value!);
 api.MapGet("/version", () => Results.Ok(new { build }));
+
+var startedAt = DateTimeOffset.UtcNow;
+var uptime = System.Diagnostics.Stopwatch.StartNew();
+var statusJson = new JsonSerializerOptions
+{
+    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    WriteIndented = true,
+    // Response is application/json (never embedded in HTML); keeps <host> and apostrophes
+    // readable in raw curl or browser output instead of \u003C / \u0027 escapes.
+    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+};
+
+// No auth: lets the operator open /api/status in a browser tab or curl to inspect server,
+// database, CORS, and vLLM health without a device token. Always returns HTTP 200 so a
+// reverse proxy or CDN never replaces the diagnostic JSON body with a generic error page.
+api.MapGet("/status", async (HttpContext context, Db db, DiacriticsModel model, TimeProvider clock) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+
+    DatabaseDiagnostic database;
+    try
+    {
+        // Close the SQLite connection before the live vLLM HTTP check below.
+        using var conn = db.Open();
+        database = Db.Diagnose(conn);
+    }
+    catch (Exception e)
+    {
+        app.Logger.LogError(e, "status database check failed");
+        database = new DatabaseDiagnostic(false, 0, 0, 0, $"{e.GetType().Name}: database check failed");
+    }
+
+    var vllm = await model.Diagnose();
+    // A sync-only server (no VRTTI_MODEL_* variables) is healthy when its database works;
+    // once any VRTTI_MODEL_* variable is set, top-level ok also requires vLLM to be ready.
+    var ok = database.Ok && (!model.HasConfigurationInput || vllm.Ready);
+
+    return Results.Json(new ServerStatusResponse(
+        Ok: ok,
+        Build: build,
+        ServerTime: UtcIso(clock.GetUtcNow()),
+        StartedAt: UtcIso(startedAt),
+        UptimeSeconds: (long)uptime.Elapsed.TotalSeconds,
+        CorsOrigins: origins,
+        Database: database,
+        Vllm: vllm), statusJson);
+});
 
 DeviceApi.Map(api);
 SpaceApi.Map(api);
@@ -443,10 +492,18 @@ app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
     {
         await model.Check(logAlways: true);
     }
+    else if (model.ConfigError is { } configError)
+    {
+        var log = scope.ServiceProvider.GetRequiredService<ILogger<DiacriticsModel>>();
+        log.LogWarning("model check: {Error} (VRTTI_MODEL_URL={Url})", configError, model.DisplayUrl);
+    }
 }));
 
 app.Run();
 return 0;
+
+static string UtcIso(DateTimeOffset time) =>
+    time.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 
 static string? BearerOf(StringValues header)
 {
