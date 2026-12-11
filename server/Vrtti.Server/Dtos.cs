@@ -129,3 +129,41 @@ public record PromptRequest(string? Prompt, string? Text);
 
 /// <summary>The model's answer to <c>POST /api/model/prompt</c>.</summary>
 public record PromptResponse(string Text);
+
+/// <summary>Body of <c>GET /api/status</c>: open server, database, CORS, and vLLM diagnostics.</summary>
+public record ServerStatusResponse(
+    bool Ok,
+    long Build,
+    string ServerTime,
+    string StartedAt,
+    long UptimeSeconds,
+    string[] CorsOrigins,
+    DatabaseDiagnostic Database,
+    VllmDiagnostic Vllm);
+
+/// <summary>Database health and aggregate counts for <c>GET /api/status</c> (no ids or names).</summary>
+public record DatabaseDiagnostic(
+    bool Ok,
+    long Devices,
+    long Spaces,
+    long LastSeq,
+    string? Error);
+
+/// <summary>Configuration and live reachability of the optional vLLM endpoint (<c>GET /api/status</c>).</summary>
+public record VllmDiagnostic(
+    bool Configured,
+    bool Reachable,
+    bool Ready,
+    string State,
+    string? Url,
+    string? ModelsUrl,
+    string Model,
+    bool ModelNameConfigured,
+    bool ApiKeyConfigured,
+    string[] ServedModels,
+    int? HttpStatus,
+    long? LatencyMs,
+    string? CheckedAt,
+    bool Cached,
+    string? Error,
+    string? Hint);

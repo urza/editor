@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -6,16 +7,89 @@ using System.Text.RegularExpressions;
 
 namespace Vrtti.Server;
 
-/// <summary>Where the user's language model is (VRTTI_MODEL_*). Null url: no model.</summary>
-public record ModelSettings(Uri? Url, string Name, string? Key)
+/// <summary>
+/// Where the user's language model is (<c>VRTTI_MODEL_*</c>). <c>Url</c> is null when
+/// <c>VRTTI_MODEL_URL</c> is unset or invalid; <c>ConfigError</c> distinguishes the two so
+/// <c>GET /api/status</c> and the startup log can report a bad URL instead of crashing on boot.
+/// </summary>
+public record ModelSettings(
+    Uri? Url,
+    string? RawUrl,
+    string? ConfigError,
+    string Name,
+    bool NameConfigured,
+    string? Key)
 {
+    public bool HasKey => Key is not null;
+
     public static ModelSettings FromEnvironment()
     {
-        var url = Environment.GetEnvironmentVariable("VRTTI_MODEL_URL");
-        return new ModelSettings(
-            string.IsNullOrWhiteSpace(url) ? null : new Uri(url.TrimEnd('/') + "/"),
-            Environment.GetEnvironmentVariable("VRTTI_MODEL_NAME") is { Length: > 0 } name ? name : "default",
-            Environment.GetEnvironmentVariable("VRTTI_MODEL_KEY") is { Length: > 0 } key ? key : null);
+        var rawUrl = Environment.GetEnvironmentVariable("VRTTI_MODEL_URL");
+        var rawName = Environment.GetEnvironmentVariable("VRTTI_MODEL_NAME");
+        var rawKey = Environment.GetEnvironmentVariable("VRTTI_MODEL_KEY");
+
+        var nameConfigured = !string.IsNullOrWhiteSpace(rawName);
+        var name = nameConfigured ? rawName!.Trim() : "default";
+        var key = rawKey is { Length: > 0 } ? rawKey : null;
+
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return new ModelSettings(null, null, null, name, nameConfigured, key);
+        }
+
+        var trimmed = rawUrl.Trim();
+        // Surrounding quotes in a Docker --env-file (`VRTTI_MODEL_URL="http://..."`) arrive
+        // literally in the process environment, where Uri.TryCreate rejects them. Report the
+        // exact mistake instead of throwing at startup.
+        if ((trimmed.StartsWith('"') && trimmed.EndsWith('"'))
+            || (trimmed.StartsWith('\'') && trimmed.EndsWith('\'')))
+        {
+            return new ModelSettings(
+                null,
+                RedactUrlText(trimmed),
+                "VRTTI_MODEL_URL contains literal quotes; remove the quotes in your env file or docker flag.",
+                name,
+                nameConfigured,
+                key);
+        }
+
+        if (!Uri.TryCreate(trimmed.TrimEnd('/') + "/", UriKind.Absolute, out var uri)
+            || uri.Scheme is not ("http" or "https")
+            || string.IsNullOrEmpty(uri.Host))
+        {
+            return new ModelSettings(
+                null,
+                RedactUrlText(trimmed),
+                "VRTTI_MODEL_URL must be an absolute http:// or https:// URL.",
+                name,
+                nameConfigured,
+                key);
+        }
+
+        return new ModelSettings(uri, StripUserInfo(uri).ToString(), null, name, nameConfigured, key);
+    }
+
+    // Strips user:pass@ before a URL enters /api/status or a log line, in case an operator
+    // put basic-auth credentials in VRTTI_MODEL_URL instead of VRTTI_MODEL_KEY.
+    public static Uri StripUserInfo(Uri uri) =>
+        string.IsNullOrEmpty(uri.UserInfo)
+            ? uri
+            : new UriBuilder(uri) { UserName = "", Password = "" }.Uri;
+
+    static string RedactUrlText(string text)
+    {
+        var clean = new string(text.Where(c => !char.IsControl(c)).ToArray());
+        var schemeEnd = clean.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd < 0)
+        {
+            return clean;
+        }
+
+        var authorityStart = schemeEnd + 3;
+        var pathStart = clean.IndexOfAny(['/', '?', '#'], authorityStart);
+        var authorityEnd = pathStart < 0 ? clean.Length : pathStart;
+        var at = clean.LastIndexOf('@', authorityEnd - 1, authorityEnd - authorityStart);
+        return at < 0 ? clean : string.Concat(clean.AsSpan(0, authorityStart), clean.AsSpan(at + 1));
     }
 }
 
@@ -67,14 +141,22 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
 
     public bool Available => settings.Url is not null;
 
+    public bool HasConfigurationInput =>
+        settings.Url is not null || settings.ConfigError is not null || settings.NameConfigured || settings.HasKey;
+
     public string Name => settings.Name;
+
+    public string? ConfigError => settings.ConfigError;
+
+    public string? DisplayUrl => settings.RawUrl;
 
     // The check asks only for the model list: it answers in milliseconds, needs no
     // model work, and finds the two usual mistakes (a wrong address, a wrong name).
     static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(3);
 
-    // GET /api/model checks live, and every app window asks it at its start. The cache
-    // keeps a room of open tabs from becoming a stream of calls to vLLM.
+    // GET /api/model and GET /api/status check live, and every app window asks /api/model
+    // at its start. The cache keeps open tabs or public status polls from becoming a stream
+    // of calls to vLLM.
     static readonly TimeSpan CheckFresh = TimeSpan.FromSeconds(30);
 
     /// <summary>
@@ -84,69 +166,237 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
     /// </summary>
     public async Task<ModelCheck> Check(bool logAlways = false)
     {
-        if (!logAlways && cache.Last is { } last && DateTime.UtcNow - last.At < CheckFresh)
+        if (!logAlways && cache.Last is { } fresh && DateTime.UtcNow - fresh.At < CheckFresh)
         {
-            return last;
+            return fresh;
         }
 
-        var watch = System.Diagnostics.Stopwatch.StartNew();
-        ModelCheck result;
+        await cache.Gate.WaitAsync();
         try
         {
-            using var timeout = new CancellationTokenSource(CheckTimeout);
-            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(settings.Url!, "models"));
-            if (settings.Key is not null)
+            if (!logAlways && cache.Last is { } last && DateTime.UtcNow - last.At < CheckFresh)
             {
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.Key);
+                return last;
             }
 
-            using var response = await http.SendAsync(request, timeout.Token);
-            if (!response.IsSuccessStatusCode)
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            ModelCheck result;
+            int? httpStatus = null;
+            try
             {
-                result = new ModelCheck("not answering", [], $"vLLM answered {(int)response.StatusCode}", DateTime.UtcNow);
+                using var timeout = new CancellationTokenSource(CheckTimeout);
+                using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(settings.Url!, "models"));
+                if (settings.Key is not null)
+                {
+                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.Key);
+                }
+
+                using var response = await http.SendAsync(request, timeout.Token);
+                httpStatus = (int)response.StatusCode;
+                if (!response.IsSuccessStatusCode)
+                {
+                    result = new ModelCheck("not answering", [], $"vLLM answered {httpStatus}", httpStatus, watch.ElapsedMilliseconds, DateTime.UtcNow);
+                }
+                else
+                {
+                    var body = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token);
+                    if (!body.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                    {
+                        result = new ModelCheck(
+                            "not answering",
+                            [],
+                            "HTTP 200 without an OpenAI 'data' model list",
+                            httpStatus,
+                            watch.ElapsedMilliseconds,
+                            DateTime.UtcNow);
+                    }
+                    else
+                    {
+                        var served = data.EnumerateArray()
+                            .Select(model => model.ValueKind == JsonValueKind.Object && model.TryGetProperty("id", out var id) ? id.GetString() ?? "" : "")
+                            .Where(id => id.Length > 0)
+                            .ToArray();
+                        result = served.Contains(settings.Name)
+                            ? new ModelCheck("answers", served, null, httpStatus, watch.ElapsedMilliseconds, DateTime.UtcNow)
+                            : new ModelCheck("name not served", served, null, httpStatus, watch.ElapsedMilliseconds, DateTime.UtcNow);
+                    }
+                }
             }
-            else
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException
+                                          or JsonException or KeyNotFoundException or InvalidOperationException)
             {
-                var body = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token);
-                var served = body.GetProperty("data").EnumerateArray()
-                    .Select(model => model.GetProperty("id").GetString() ?? "")
-                    .ToArray();
-                result = served.Contains(settings.Name)
-                    ? new ModelCheck("answers", served, null, DateTime.UtcNow)
-                    : new ModelCheck("name not served", served, null, DateTime.UtcNow);
+                // HttpRequestException.Message includes "(host:port)", whereas its SocketException
+                // InnerException omits the target address.
+                var why = e switch
+                {
+                    OperationCanceledException => $"no answer in {CheckTimeout.TotalSeconds:0} s",
+                    JsonException when httpStatus is not null => $"HTTP {httpStatus} body is not valid JSON",
+                    HttpRequestException => $"HttpRequestException: {e.Message}",
+                    _ => $"{e.GetType().Name}: {e.InnerException?.Message ?? e.Message}",
+                };
+                result = new ModelCheck("not answering", [], why, httpStatus, watch.ElapsedMilliseconds, DateTime.UtcNow);
             }
+
+            var previous = cache.Last;
+            cache.Last = result;
+            if (logAlways || previous?.State != result.State)
+            {
+                LogCheck(result, watch.ElapsedMilliseconds);
+            }
+
+            return result;
         }
-        catch (Exception e) when (e is HttpRequestException or OperationCanceledException
-                                      or JsonException or KeyNotFoundException or InvalidOperationException)
+        finally
         {
-            result = new ModelCheck("not answering", [], e is OperationCanceledException
-                ? $"no answer in {CheckTimeout.TotalSeconds:0} s"
-                : $"{e.GetType().Name}: {e.InnerException?.Message ?? e.Message}", DateTime.UtcNow);
+            cache.Gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Builds the public <c>vllm</c> block of <c>GET /api/status</c>: whether a model is
+    /// configured, whether vLLM answers, and what to change when something fails. Never
+    /// exposes <c>VRTTI_MODEL_KEY</c> or credentials embedded in a URL.
+    /// </summary>
+    public async Task<VllmDiagnostic> Diagnose()
+    {
+        if (!Available)
+        {
+            if (settings.ConfigError is { } configError)
+            {
+                return new VllmDiagnostic(
+                    Configured: false,
+                    Reachable: false,
+                    Ready: false,
+                    State: "invalid url",
+                    Url: settings.RawUrl,
+                    ModelsUrl: null,
+                    Model: settings.Name,
+                    ModelNameConfigured: settings.NameConfigured,
+                    ApiKeyConfigured: settings.HasKey,
+                    ServedModels: [],
+                    HttpStatus: null,
+                    LatencyMs: null,
+                    CheckedAt: null,
+                    Cached: false,
+                    Error: configError,
+                    Hint: "Set VRTTI_MODEL_URL to a full http:// or https:// URL without quotes, for example http://10.0.0.5:8000/v1.");
+            }
+
+            var missingHint = settings.NameConfigured || settings.HasKey
+                ? "VRTTI_MODEL_NAME or VRTTI_MODEL_KEY is set, while VRTTI_MODEL_URL is missing. Add -e VRTTI_MODEL_URL=http://<host>:8000/v1."
+                : "Pass -e VRTTI_MODEL_URL=http://<host>:8000/v1 and -e VRTTI_MODEL_NAME=<model> to the sync server.";
+
+            return new VllmDiagnostic(
+                Configured: false,
+                Reachable: false,
+                Ready: false,
+                State: "not configured",
+                Url: null,
+                ModelsUrl: null,
+                Model: settings.Name,
+                ModelNameConfigured: settings.NameConfigured,
+                ApiKeyConfigured: settings.HasKey,
+                ServedModels: [],
+                HttpStatus: null,
+                LatencyMs: null,
+                CheckedAt: null,
+                Cached: false,
+                Error: "VRTTI_MODEL_URL is not set.",
+                Hint: missingHint);
         }
 
         var previous = cache.Last;
-        cache.Last = result;
-        if (logAlways || previous?.State != result.State)
+        var check = await Check();
+        var cached = ReferenceEquals(previous, check);
+        var displayBase = ModelSettings.StripUserInfo(settings.Url!);
+        var modelsUrl = new Uri(displayBase, "models").ToString();
+        var checkedAt = check.At.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+
+        var (reachable, ready, error, hint) = check.State switch
         {
-            LogCheck(result, watch.ElapsedMilliseconds);
+            "answers" => (true, true, (string?)null, (string?)null),
+            "name not served" => (
+                true,
+                false,
+                check.Served.Length == 0
+                    ? "vLLM answered, but returned an empty model list."
+                    : $"vLLM answers, but does not serve \"{settings.Name}\".",
+                check.Served.Length switch
+                {
+                    0 => "Check that vLLM finished loading its model.",
+                    1 => $"Set VRTTI_MODEL_NAME={check.Served[0]} on the sync server.",
+                    _ => $"Set VRTTI_MODEL_NAME to one of: {string.Join(", ", check.Served)}.",
+                }),
+            _ => (false, false, check.Why, HintForFailure(displayBase, modelsUrl, check)),
+        };
+
+        return new VllmDiagnostic(
+            Configured: true,
+            Reachable: reachable,
+            Ready: ready,
+            State: check.State,
+            Url: displayBase.ToString(),
+            ModelsUrl: modelsUrl,
+            Model: settings.Name,
+            ModelNameConfigured: settings.NameConfigured,
+            ApiKeyConfigured: settings.HasKey,
+            ServedModels: check.Served,
+            HttpStatus: check.HttpStatus,
+            LatencyMs: check.LatencyMs,
+            CheckedAt: checkedAt,
+            Cached: cached,
+            Error: error,
+            Hint: hint);
+    }
+
+    string HintForFailure(Uri displayBase, string modelsUrl, ModelCheck check)
+    {
+        if (check.HttpStatus is 401 or 403)
+        {
+            return settings.HasKey
+                ? "vLLM rejected VRTTI_MODEL_KEY. Check that it matches vLLM's --api-key."
+                : "vLLM requires an API key. Set VRTTI_MODEL_KEY on the sync server.";
         }
 
-        return result;
+        if (check.HttpStatus == 404)
+        {
+            return !displayBase.AbsolutePath.EndsWith("/v1/", StringComparison.OrdinalIgnoreCase)
+                ? "VRTTI_MODEL_URL should end with /v1 (for example http://10.0.0.5:8000/v1) so the server queries /v1/models."
+                : $"GET {modelsUrl} returned 404. Check that an OpenAI-compatible vLLM server listens at that address.";
+        }
+
+        if (check.HttpStatus == 200)
+        {
+            return $"GET {modelsUrl} returned HTTP 200 without an OpenAI model list. Check that VRTTI_MODEL_URL points to vLLM's /v1 API and not a web page.";
+        }
+
+        if (check.HttpStatus is not null)
+        {
+            return $"GET {modelsUrl} returned HTTP {check.HttpStatus}. Check vLLM and any reverse proxy in front of it.";
+        }
+
+        if (displayBase.IsLoopback && File.Exists("/.dockerenv"))
+        {
+            return "localhost inside Docker points to the sync server container itself. Use the vLLM host IP or host.docker.internal.";
+        }
+
+        return $"Check that vLLM is running, listening on a non-loopback address, and reachable from the sync server at {modelsUrl}.";
     }
 
     void LogCheck(ModelCheck check, long ms)
     {
+        var displayUrl = ModelSettings.StripUserInfo(settings.Url!);
         switch (check.State)
         {
             case "answers":
-                log.LogInformation("model check: {Url} answers, \"{Name}\" is served ({Ms} ms)", settings.Url, settings.Name, ms);
+                log.LogInformation("model check: {Url} answers, \"{Name}\" is served ({Ms} ms)", displayUrl, settings.Name, ms);
                 break;
             case "name not served":
                 log.LogWarning("model check: {Url} answers, but it does not serve \"{Name}\"; it serves {Served}",
-                    settings.Url, settings.Name, string.Join(", ", check.Served.Select(name => $"\"{name}\"")));
+                    displayUrl, settings.Name, string.Join(", ", check.Served.Select(name => $"\"{name}\"")));
                 break;
             default:
-                log.LogWarning("model check: {Url} is not answering ({Why})", settings.Url, check.Why);
+                log.LogWarning("model check: {Url} is not answering ({Why})", displayUrl, check.Why);
                 break;
         }
     }
@@ -287,7 +537,7 @@ public sealed partial class DiacriticsModel(HttpClient http, ModelSettings setti
 /// The result of a model check. <c>State</c> is "answers", "not answering" or "name not
 /// served"; <c>Why</c> says why it is not answering.
 /// </summary>
-public record ModelCheck(string State, string[] Served, string? Why, DateTime At);
+public record ModelCheck(string State, string[] Served, string? Why, int? HttpStatus, long LatencyMs, DateTime At);
 
 /// <summary>The answer text (null on a failure) and one log line on what happened.</summary>
 public record ModelAnswer(string? Text, string Outcome);
@@ -298,5 +548,9 @@ public record ModelAnswer(string? Text, string Outcome);
 /// </summary>
 public sealed class ModelCheckCache
 {
+    // Serializes cold-cache probes so concurrent /api/status or /api/model hits share one
+    // outgoing GET /models call to vLLM.
+    public SemaphoreSlim Gate { get; } = new(1, 1);
+
     public ModelCheck? Last { get; set; }
 }
