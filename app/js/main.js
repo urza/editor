@@ -437,12 +437,17 @@ async function start() {
   // note, which it opens first: the store has no safe way to change the text
   // of a note that is not on screen (a parked editor state would write the
   // old text back). The key shortcut passes no id and works on the selection.
+  function noModelMessage() {
+    if (!sync?.isConfigured) return "no sync server is set";
+    return sync.modelError ? sync.modelError.message : "the sync server has no model";
+  }
+
   /** @param {string | undefined} id @param {boolean} withModel */
   async function runDiacritics(id, withModel) {
     // Asked again here: the answer from startup is "no" when the device was
     // offline then (code review, UX finding 4).
     if (withModel && !sync?.hasModel && !(await sync?.probeModel())) {
-      statusbar.notice(sync?.isConfigured ? "the sync server has no model" : "no sync server is set");
+      statusbar.notice(noModelMessage());
       return;
     }
     const target = id ?? store.activeId;
@@ -489,7 +494,7 @@ async function start() {
     title: "Ask model (vllm)…",
     run: async (id) => {
       if (!sync?.hasModel && !(await sync?.probeModel())) {
-        statusbar.notice(sync?.isConfigured ? "the sync server has no model" : "no sync server is set");
+        statusbar.notice(noModelMessage());
         return;
       }
       const target = id ?? store.activeId;
