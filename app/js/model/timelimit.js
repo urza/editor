@@ -31,6 +31,12 @@
 export const LIMITS = {
   /** One request to the sync server, headers and body. */
   request: 60_000,
+  /**
+   * Lightweight reachability probe (GET /api/model and Settings › Sync › test).
+   * Covers the server's 3 s vLLM check plus slow mobile handshakes without
+   * leaving Settings waiting a full minute on a silent host.
+   */
+  probe: 8000,
   /** One paragraph to the model on the server, which can take long. */
   model: 5 * 60_000,
   /**

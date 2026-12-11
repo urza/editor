@@ -3,7 +3,7 @@
 // app files change. gen_sw.py also writes the version into the line below,
 // so this file changes with every build: an iPhone ignored a change of the
 // imported sw-precache.js alone and kept an old build. Do not drop the ?v=.
-importScripts("./sw-precache.js?v=8a4524c47b85-473062271b5f");
+importScripts("./sw-precache.js?v=560b58fada2d-473062271b5f");
 
 const CACHE = "vrtti-" + self.__PRECACHE.version;
 // Spellcheck WASM + Czech dictionary (~8.9 MB on the wire) live in their own

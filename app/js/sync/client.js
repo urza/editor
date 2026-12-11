@@ -264,6 +264,15 @@ export function createSyncClient({ store, keyring }) {
 
   /** @param {SyncStatus} next */
   function setStatus(next) {
+    if (
+      status.state === next.state &&
+      status.message === next.message &&
+      status.lastSyncAt === next.lastSyncAt &&
+      status.directoryMissing === next.directoryMissing &&
+      status.settingsRefused === next.settingsRefused
+    ) {
+      return;
+    }
     status = next;
     events.dispatchEvent(new CustomEvent("status", { detail: status }));
     // The leader's status is everyone's status (architecture.md §14.3).
@@ -289,6 +298,12 @@ export function createSyncClient({ store, keyring }) {
     if (started) return;
     status = payload.status;
     events.dispatchEvent(new CustomEvent("status", { detail: status }));
+  });
+
+  // A new non-leader window asks on load so Settings › Sync reflects an
+  // existing error or lastSyncAt right away instead of waiting for the next poll.
+  on("sync-status-request", () => {
+    if (started) post("sync-status", { status });
   });
 
   on("sync-request", () => {
@@ -349,7 +364,13 @@ export function createSyncClient({ store, keyring }) {
 
   /** @param {Response} res */
   function httpError(res) {
-    return new SyncError("server error " + res.status, res.status);
+    // A reverse proxy (Caddy, nginx, Cloudflare) returns 502/503/504 when the
+    // sync container behind it is down or unreachable.
+    const message =
+      res.status === 502 || res.status === 503 || res.status === 504
+        ? "API not reachable (HTTP " + res.status + ")"
+        : "server error " + res.status;
+    return new SyncError(message, res.status);
   }
 
   // ---- Spaces (architecture.md §27) ---------------------------------------
@@ -1540,6 +1561,7 @@ export function createSyncClient({ store, keyring }) {
       return;
     }
     running = true;
+    probeAt = 0;
     try {
       do {
         queued = false;
@@ -1639,6 +1661,7 @@ export function createSyncClient({ store, keyring }) {
     // sidebar updates its space-dependent header controls right away.
     events.dispatchEvent(new CustomEvent("spaces"));
     // Only a device token answers /api/model (§27); probeModel checks it.
+    probeAt = 0;
     void probeModel();
   }
 
@@ -1675,13 +1698,30 @@ export function createSyncClient({ store, keyring }) {
   /** @returns {Promise<{ok: boolean, message?: string}>} */
   async function testConnection() {
     if (!isConfigured()) return { ok: false, message: "no server configured" };
+    probeAt = 0;
     try {
-      const res = await request("/api/spaces");
-      if (res.status === 401) return { ok: false, message: "this device is not registered" };
-      if (!res.ok) return { ok: false, message: "server error " + res.status };
+      const res = await request("/api/spaces", { limit: LIMITS.probe });
+      if (res.status === 401) {
+        if (!running) setStatus({ state: "error", message: "this device is not registered", lastSyncAt });
+        return { ok: false, message: "this device is not registered" };
+      }
+      if (!res.ok) {
+        const message =
+          res.status === 502 || res.status === 503 || res.status === 504
+            ? "API not reachable (HTTP " + res.status + ")"
+            : "server error " + res.status;
+        if (!running) setStatus({ state: "error", message, lastSyncAt });
+        return { ok: false, message };
+      }
+      if (status.state === "error" || status.state === "offline") void syncNow();
       return { ok: true };
-    } catch {
-      return { ok: false, message: "no answer from the server" };
+    } catch (err) {
+      if (!navigator.onLine) {
+        if (!running) setStatus({ state: "offline", lastSyncAt });
+        return { ok: false, message: "device is offline" };
+      }
+      if (!running) setStatus({ state: "error", message: "no answer from the server", lastSyncAt });
+      return { ok: false, message: isNoAnswer(err) ? "API not reachable (no answer)" : "API not reachable" };
     }
   }
 
@@ -1850,15 +1890,19 @@ export function createSyncClient({ store, keyring }) {
     // The leader owns the cursors and keeps them in memory; a re-read here
     // could land between its page and that page's write and step back.
     if (!started) await readCursors();
-    if (!started) setStatus({ state: isConfigured() ? "idle" : needsUpgrade() ? "error" : "off" });
+    if (!started) {
+      setStatus({ state: isConfigured() ? "idle" : needsUpgrade() ? "error" : "off" });
+      if (isConfigured()) post("sync-status-request", {});
+    }
+    probeAt = 0;
     void probeModel();
   }
 
   // ---- The user's language model (.work/mixed-spellcheck/plan.md) ---------
   //
-  // The sync server can pass text to a model for "Add diacritics (vllm)".
-  // Asked once per configuration, in every window (not only the sync leader),
-  // because any window can show the menu entry.
+  // The sync server can pass text to a model for "Add diacritics (vllm)" and
+  // "Ask model (vllm)". Asked once per configuration, in every window (not only
+  // the sync leader), because any window can show the menu entry.
   let model = false;
   /**
    * The last answer of GET /api/model: the model name and a live check
@@ -1867,40 +1911,127 @@ export function createSyncClient({ store, keyring }) {
    * @type {{name: string, state: string, why?: string | null} | null}
    */
   let modelState = null;
+  /**
+   * Why the last GET /api/model check could not read the server's model state,
+   * or null when the server answered cleanly. Kept separate from `model` so a
+   * brief network drop does not blink out the status bar button or menu items,
+   * while Settings › Sync › vLLM model never claims "not configured" when the
+   * sync API itself is unreachable.
+   * @type {{kind: "unreachable" | "offline" | "auth" | "http", status?: number, message: string} | null}
+   */
+  let modelError = null;
+  // Deduplicates overlapping probeModel() calls and absorbs the immediate
+  // repaint Settings triggers when status or hasModel changes right after a probe.
+  const PROBE_FRESH = 1500;
+  let probeAt = 0;
+  let probeKey = "";
+  /** @type {Promise<boolean> | null} */
+  let probing = null;
 
   async function probeModel() {
-    // Set together at the end: Settings asks again while the menu may be
-    // open, and the entry must not blink out during the request.
-    let has = false;
-    /** @type {typeof modelState} */
-    let state = null;
-    if (isConfigured()) {
+    if (!isConfigured()) {
+      const changed = model || modelState !== null || modelError !== null;
+      model = false;
+      modelState = null;
+      modelError = null;
+      probeAt = 0;
+      probeKey = "";
+      if (changed) events.dispatchEvent(new CustomEvent("model"));
+      return false;
+    }
+    const key = config.url + "\n" + config.token;
+    if (probing && probeKey === key) return probing;
+    if (probeKey === key && Date.now() - probeAt < PROBE_FRESH) return model;
+
+    probeKey = key;
+    const runProbe = (async () => {
+      // Set together at the end: Settings asks again while the menu may be
+      // open, and the entry must not blink out during the request.
+      let has = model;
+      /** @type {typeof modelState} */
+      let state = modelState;
+      /** @type {typeof modelError} */
+      let err = null;
       try {
-        const res = await request("/api/model");
-        // 404: a server from before this endpoint, which has no model.
+        const res = await request("/api/model", { limit: LIMITS.probe });
         if (res.ok) {
           const info = await res.json();
           has = info.diacritics === true;
-          if (has && info.state) state = { name: info.name, state: info.state, why: info.why };
+          state = has && info.state ? { name: info.name, state: info.state, why: info.why } : null;
+          err = null;
+          if (status.state === "error" || status.state === "offline") void syncNow();
+        } else if (res.status === 401 || res.status === 403) {
+          has = false;
+          state = null;
+          err = {
+            kind: "auth",
+            status: res.status,
+            message: res.status === 401 ? "this device is not registered" : "access refused (HTTP 403)",
+          };
+          if (!running && res.status === 401) {
+            setStatus({ state: "error", message: "this device is not registered", lastSyncAt });
+          }
+        } else if (res.status === 404) {
+          // 404 while sync works: a server from before /api/model, which has no
+          // model. 404 while sync also fails: wrong server URL or proxy path.
+          has = false;
+          state = null;
+          err =
+            status.state === "error"
+              ? { kind: "http", status: 404, message: "API endpoint not found (HTTP 404)" }
+              : null;
+        } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+          err = { kind: "unreachable", status: res.status, message: "API not reachable, HTTP " + res.status };
+          if (!running) {
+            setStatus({ state: "error", message: "API not reachable (HTTP " + res.status + ")", lastSyncAt });
+          }
+        } else {
+          err = { kind: "http", status: res.status, message: "API error, HTTP " + res.status };
+          if (!running) {
+            setStatus({ state: "error", message: "server error " + res.status, lastSyncAt });
+          }
         }
-      } catch {
-        // Offline: keep the last answer, so a network error while Settings
-        // repaints does not hide the menu entry. At startup the last answer
-        // is "no model"; the command asks again (runDiacritics in main.js).
-        return model;
+      } catch (e) {
+        // Offline / unreachable: keep `has` (`model`) so a transient drop while
+        // Settings repaints does not hide the menu entry, and record `err` so
+        // Settings › Sync › vLLM model explains that the API could not be reached.
+        if (!navigator.onLine) {
+          err = { kind: "offline", message: "device is offline" };
+          if (!running) setStatus({ state: "offline", lastSyncAt });
+        } else {
+          err = {
+            kind: "unreachable",
+            message: isNoAnswer(e) ? "API not reachable, no answer" : "API not reachable",
+          };
+          if (!running) {
+            setStatus({ state: "error", message: "no answer from the server", lastSyncAt });
+          }
+        }
       }
+      if (probeKey !== key || !isConfigured()) return model;
+      probeAt = Date.now();
+      const changed =
+        model !== has ||
+        modelState?.name !== state?.name ||
+        modelState?.state !== state?.state ||
+        modelState?.why !== state?.why ||
+        modelError?.kind !== err?.kind ||
+        modelError?.message !== err?.message;
+      model = has;
+      modelState = state;
+      modelError = err;
+      // The status bar mounts before startup's probeModel() settles; notify it so
+      // the vllm button appears or hides without waiting for a reload.
+      if (changed) events.dispatchEvent(new CustomEvent("model"));
+      return model;
+    })();
+
+    probing = runProbe;
+    try {
+      return await runProbe;
+    } finally {
+      if (probing === runProbe) probing = null;
     }
-    const changed =
-      model !== has ||
-      modelState?.name !== state?.name ||
-      modelState?.state !== state?.state ||
-      modelState?.why !== state?.why;
-    model = has;
-    modelState = state;
-    // The status bar mounts before startup's probeModel() settles; notify it so
-    // the vllm button appears or hides without waiting for a reload.
-    if (changed) events.dispatchEvent(new CustomEvent("model"));
-    return model;
   }
 
   /**
@@ -2114,6 +2245,9 @@ export function createSyncClient({ store, keyring }) {
     },
     get modelState() {
       return modelState;
+    },
+    get modelError() {
+      return modelError;
     },
     addDiacritics,
     askModel,

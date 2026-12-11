@@ -182,19 +182,40 @@ function formatBytes(bytes) {
  */
 let updateStatus = null;
 
-/** The sync state as the status bar says it, from one table, so the two never disagree. */
+/** @param {string | undefined} message */
+function isUnreachableMessage(message) {
+  return Boolean(message && (message === "no answer from the server" || message.startsWith("API not reachable")));
+}
+
+/** The sync state for the Settings rail and status row. */
 function syncStateWord() {
   if (!sync) return SYNC_LABEL.off;
-  const { state } = sync.status;
+  const { state, message } = sync.status;
+  if (state === "error" && isUnreachableMessage(message)) return "not reachable";
+  if (state === "syncing" && sync.modelError?.kind === "unreachable") return "not reachable";
   return SYNC_LABEL[state] ?? state;
 }
 
 /** One line for the sync status row: state, why, last sync time, and any test result. */
 function syncStatusText() {
   if (!sync) return SYNC_LABEL.off;
-  const { message, lastSyncAt } = sync.status;
-  let text = syncStateWord();
-  if (message) text += " (" + message + ")";
+  const { state, message, lastSyncAt } = sync.status;
+  let text;
+  if (state === "error" && isUnreachableMessage(message)) {
+    // Say plainly that the sync API could not be reached; keep any extra
+    // detail such as "no answer from the server" or "HTTP 502" in parentheses.
+    const detail = message?.startsWith("API not reachable")
+      ? message.slice("API not reachable".length).trim()
+      : message
+        ? "(" + message + ")"
+        : "";
+    text = detail ? "API not reachable " + detail : "API not reachable";
+  } else if (state === "syncing" && sync.modelError?.kind === "unreachable") {
+    text = "API not reachable";
+  } else {
+    text = syncStateWord();
+    if (message) text += " (" + message + ")";
+  }
   if (lastSyncAt) {
     text += " · last sync " + new Date(lastSyncAt).toLocaleTimeString();
   }
@@ -537,17 +558,28 @@ const SECTIONS = [
         visible: () => Boolean(sync?.isConfigured),
         value: async (repaint) => {
           const hadModel = Boolean(sync?.hasModel);
+          const prevError = sync?.modelError?.message ?? null;
           await sync?.probeModel();
-          // If the server gained or lost a model since startup, repaint so
-          // Editor's diacritics toggle follows without reopening Settings.
-          if (Boolean(sync?.hasModel) !== hadModel) repaint?.();
-          if (!sync?.hasModel) return "not configured";
+          // Repaint when model availability or API reachability changed so
+          // Editor's diacritics toggle and Sync › Status stay in step.
+          if (Boolean(sync?.hasModel) !== hadModel || (sync?.modelError?.message ?? null) !== prevError) {
+            repaint?.();
+          }
+          if (sync?.modelError) return `cannot check (${sync.modelError.message})`;
+          if (!sync?.hasModel) {
+            if (sync?.status.state === "error" && sync.status.message) {
+              const reason = isUnreachableMessage(sync.status.message) ? "API not reachable" : sync.status.message;
+              return `cannot check (${reason})`;
+            }
+            if (sync?.status.state === "offline") return "cannot check (device is offline)";
+            return "not configured";
+          }
           const m = sync.modelState;
           // A server from before the check sends no state.
           if (!m) return "configured";
           if (m.state === "answers") return `${m.name}, answers`;
           if (m.state === "name not served") return `vLLM answers, but does not serve “${m.name}”`;
-          return `not answering${m.why ? ` (${m.why})` : ""}`;
+          return `vLLM not answering${m.why ? ` (${m.why})` : ""}`;
         },
       },
       {
@@ -1454,11 +1486,20 @@ function makeRow(item, refresh) {
   if (item.type === "info") {
     const value = document.createElement("span");
     value.className = "settings-value";
+    let seq = 0;
     paintOwn = () => {
-      // A sync value renders at once; a promise fills the span when it lands.
-      Promise.resolve(item.value ? item.value(refresh) : "").then((text) => {
-        value.textContent = text;
-      });
+      // A sync value renders at once; an initial async probe shows "checking…"
+      // until it settles, and `seq` drops late answers from superseded paints.
+      const my = ++seq;
+      const result = item.value ? item.value(refresh) : "";
+      if (typeof result === "string") {
+        value.textContent = result;
+      } else {
+        if (!value.textContent) value.textContent = "checking…";
+        Promise.resolve(result).then((text) => {
+          if (my === seq) value.textContent = text;
+        });
+      }
     };
     row.appendChild(value);
   }
@@ -1491,11 +1532,18 @@ function makeRow(item, refresh) {
       buttons.push({ el: btn, spec });
       controls.appendChild(btn);
     }
+    let seq = 0;
     paintOwn = () => {
       if (valueEl) {
-        Promise.resolve(item.value ? item.value(refresh) : "").then((text) => {
-          if (valueEl) valueEl.textContent = text;
-        });
+        const my = ++seq;
+        const result = item.value ? item.value(refresh) : "";
+        if (typeof result === "string") {
+          valueEl.textContent = result;
+        } else {
+          Promise.resolve(result).then((text) => {
+            if (my === seq && valueEl) valueEl.textContent = text;
+          });
+        }
       }
       for (const { el, spec } of buttons) {
         if (spec.visible) el.hidden = !spec.visible();
@@ -1836,7 +1884,14 @@ export function mountSettings(deps = {}) {
   // A sync run is the one thing here that changes on its own, on a timer and
   // on the network. The status row would otherwise sit at whatever it said
   // when the panel opened.
+  let lastSeenSyncAt = sync?.status.lastSyncAt;
   sync?.events.addEventListener("status", () => {
+    if (sync && sync.status.lastSyncAt !== lastSeenSyncAt) {
+      lastSeenSyncAt = sync.status.lastSyncAt;
+      if (sync.status.state === "idle" && testResult && testResult !== "connected" && testResult !== "…") {
+        testResult = "";
+      }
+    }
     if (!panel.hidden) refresh();
   });
   // The grid and the space rows follow the space logs (§27).
@@ -1936,6 +1991,7 @@ export function mountSettings(deps = {}) {
   function close() {
     if (panel.hidden) return;
     gridNote = "";
+    testResult = "";
     // The panel opens on its rows the next time, never on a page of last week.
     // No refocus: the lines below decide where the focus goes.
     closeSub(false);
