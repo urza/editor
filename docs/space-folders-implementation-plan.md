@@ -54,11 +54,10 @@ Plan for one commit per step so each stage stays reviewable and keeps the app ru
   - Add file-type filters to `Picker::Save` (`Plain text (.md, .txt)`, `Encrypted age file (.age)`, and `All files (*)`) when encryption is available so the native OS Save dialog shows `.age` as an explicit option alongside plain `.md`.
   - In `Disk::root`, re-run `canonical_for` whenever `!snapshot.verified || snapshot.stale`. A drive that was unmounted at app start then recovers automatically as soon as the user mounts it.
 - **[src-tauri/src/lib.rs](../src-tauri/src/lib.rs), [src-tauri/build.rs](../src-tauri/build.rs), [src-tauri/capabilities/default.json](../src-tauri/capabilities/default.json)**:
-  - Register `disk_remove`, grant `allow-disk-remove`, generate its permission file, and add `"remove": true` to `window.vrttiDesktop` in `desktop_marker_js`.
-- **[app/js/model/capabilities.js](../app/js/model/capabilities.js), [app/js/storage/native.js](../app/js/storage/native.js), [app/js/storage/fsa.js](../app/js/storage/fsa.js)**:
-  - Export `canRemoveDisk` (`window.vrttiDesktop?.remove === true`) for shell version checks.
-  - Add `NativeFileHandle.prototype.remove()` calling `disk_remove`.
-  - Add `canRemoveFile(handle)` and `removeFile(handle)` in `fsa.js` (calling `handle.remove()` after `ensurePermission(handle, "readwrite")` on Chromium FSA handles).
+  - Register `disk_remove`, grant `allow-disk-remove`, and generate its permission file.
+- **[app/js/storage/native.js](../app/js/storage/native.js), [app/js/storage/fsa.js](../app/js/storage/fsa.js)**:
+  - Add `NativeFileHandle.prototype.remove()` calling `disk_remove` directly (catching an unknown-command IPC error if an older desktop shell binary runs a newer web build).
+  - Add `canRemoveFile(handle)` and `removeFile(handle)` in `fsa.js` (true for native handles, and checking `typeof handle.remove === "function"` plus `ensurePermission(handle, "readwrite")` on browser FSA handles).
   - Pass `types` (plain `.md`/`.txt` and encrypted `.age`) into `window.showSaveFilePicker` in `saveFilePicker` when encryption is available, matching the native Save dialog.
   - Add `isDirectoryReachable(dirHandle)` in `fsa.js` to test whether a space folder itself exists on disk.
   - Update `NativeHandle.prototype.isSameEntry` to compare normalized `fullPath` values (case-insensitive on Windows paths) when `root` IDs differ. Clicking a space-folder file inside an ancestor `Open folder` tree, `Open file…`, or OS `Open with` then matches `bufferForHandle` instead of opening a duplicate local tab.
