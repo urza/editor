@@ -171,6 +171,7 @@ pub fn run() {
             disk::disk_read_bytes,
             disk::disk_write,
             disk::disk_rename,
+            disk::disk_remove,
             disk::disk_reveal,
             disk::disk_prune
         ])

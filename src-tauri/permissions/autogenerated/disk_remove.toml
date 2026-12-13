@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-disk-remove"
+description = "Enables the disk_remove command without any pre-configured scope."
+commands.allow = ["disk_remove"]
+
+[[permission]]
+identifier = "deny-disk-remove"
+description = "Denies the disk_remove command without any pre-configured scope."
+commands.deny = ["disk_remove"]

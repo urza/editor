@@ -69,6 +69,25 @@ function childPath(path, name) {
 }
 
 /**
+ * Normalize an absolute display path so two distinct native roots pointing at
+ * the same file or folder (for example a space folder inside an ancestor Open
+ * folder tree, or a standalone file root from Open file / Open with) compare
+ * equal. Case-insensitive on Windows paths.
+ * @param {string} raw
+ */
+function normalizePathForCompare(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  const isWindows = raw.includes("\\") || /^[a-zA-Z]:/.test(raw);
+  let p = raw.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");
+  const unc = p.startsWith("//");
+  p = (unc ? "//" : "") + p.slice(unc ? 2 : 0).replace(/\/+/g, "/");
+  if (p.length > 1 && !/^[a-zA-Z]:\/$/.test(p)) {
+    p = p.replace(/\/+$/, "");
+  }
+  return isWindows ? p.toLowerCase() : p;
+}
+
+/**
  * The fields both handle kinds carry, and the four methods that are the same
  * for both. Subclasses add only own data fields, so a structured clone of any
  * handle is the descriptor and nothing more.
@@ -110,15 +129,22 @@ class NativeHandle {
   }
 
   /**
-   * A root picked twice keeps its id, so identity is a field comparison and
-   * costs no IPC. A real FSA handle is never equal to one of these; fsa.js
-   * sameEntry() answers that case without a call.
+   * A root picked twice keeps its id, so same-root identity is a field
+   * comparison and costs no IPC. When root IDs differ (a space folder inside
+   * an ancestor Open folder tree, or Open file / Open with on a space-folder
+   * file), fall back to normalized fullPath comparison so vrtti focuses the
+   * existing note instead of opening a duplicate local tab. A real FSA handle
+   * is never equal to one of these; fsa.js sameEntry() answers that case
+   * without a call.
    * @param {any} other
    */
   async isSameEntry(other) {
-    return Boolean(
-      other && other.native && other.root === this.root && other.path === this.path
-    );
+    if (!other || !other.native) return false;
+    if (other.kind && this.kind && other.kind !== this.kind) return false;
+    if (other.root === this.root && other.path === this.path) return true;
+    const a = normalizePathForCompare(this.fullPath);
+    const b = normalizePathForCompare(other.fullPath);
+    return Boolean(a && b && a === b);
   }
 }
 
@@ -175,6 +201,13 @@ class NativeDirectoryHandle extends NativeHandle {
       rootPath: this.rootPath,
       path: childPath(this.path, name),
     });
+  }
+  /**
+   * Check whether this directory itself still exists on disk without reading
+   * all its entries. Used as the unmounted-drive guard for space folders.
+   */
+  async stat() {
+    return call("disk_stat", { root: this.root, path: this.path });
   }
 }
 
@@ -260,8 +293,24 @@ class NativeFileHandle extends NativeHandle {
       path: this.path,
       newName,
     });
+    // Standalone file roots have path === "" and store the file path in
+    // rootPath. Keep rootPath in sync so fullPath and isSameEntry stay right
+    // after a rename, Encrypt, or Decrypt.
+    if (this.path === "" && this.rootPath) {
+      const trimmed = this.rootPath.replace(/[\\/]+$/, "");
+      const sepIndex = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+      this.rootPath = sepIndex >= 0 ? trimmed.slice(0, sepIndex + 1) + result.name : result.name;
+    }
     this.path = result.path;
     this.name = result.name;
+  }
+
+  /**
+   * Delete this file on disk. Older desktop shell binaries without disk_remove
+   * reject with an IPC error, which trashBuffer treats as a delete refusal.
+   */
+  async remove() {
+    await call("disk_remove", { root: this.root, path: this.path });
   }
 }
 
@@ -322,6 +371,10 @@ class OldBrowserHandle {
   }
 
   async move() {
+    throw noGrant();
+  }
+
+  async remove() {
     throw noGrant();
   }
 
@@ -416,9 +469,10 @@ export async function pickFile() {
   return new NativeFileHandle(rootFields(await pick("disk_pick_file", {})));
 }
 
-/** @param {string} suggestedName */
-export async function pickSave(suggestedName) {
-  return new NativeFileHandle(rootFields(await pick("disk_pick_save", { suggestedName })));
+/** @param {string} suggestedName @param {{allowAge?: boolean}} [options] */
+export async function pickSave(suggestedName, options) {
+  const args = options?.allowAge ? { suggestedName, allowAge: true } : { suggestedName };
+  return new NativeFileHandle(rootFields(await pick("disk_pick_save", args)));
 }
 
 /**
