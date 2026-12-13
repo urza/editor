@@ -227,7 +227,7 @@ function syncStatusText() {
 
 /** The two modes of a space (§25, §27), in the order the select offers them. */
 const SPACE_MODES = [
-  { value: "list", label: "Titles only" },
+  { value: "list", label: "Keep in drawer" },
   { value: "tab", label: "Open as tabs" },
 ];
 
@@ -608,8 +608,8 @@ const SECTIONS = [
         label: "Your spaces",
         hint: hasDisk ? "Click a color square to change it." : "Tap a color square to change it.",
         more: hasDisk
-          ? "Choose whether each space opens notes as tabs or lists titles only. Back up writes every note of a space into a folder as plain text or .age files."
-          : "Choose whether each space opens notes as tabs or lists titles only. To leave a space, untick this device in Settings › Devices.",
+          ? "Choose whether each space opens notes as tabs or keeps them in its drawer. Back up writes every note of a space into a folder as plain text or .age files."
+          : "Choose whether each space opens notes as tabs or keeps them in its drawer. To leave a space, untick this device in Settings › Devices.",
         headerAction: {
           key: "space-create",
           button: "+ new space",

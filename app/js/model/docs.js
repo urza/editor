@@ -38,17 +38,14 @@ import {
   applySyncBatch,
   deleteBuffer,
   deleteHandle,
-  deleteRemote,
   getAllBuffers,
   getAllHandles,
   getBuffer,
   getHandle,
-  getRemotes,
   newBufferRecord,
   putBuffer,
   putBuffersBatch,
   putHandle,
-  putRemote,
   MAIN_WORKSPACE,
 } from "../storage/idb.js";
 import {
@@ -76,16 +73,16 @@ import { needsReencrypt } from "../crypto/spaces.js";
 // (editor/lang.js explains why the two stay together).
 import { detectFromName, isLang } from "../editor/lang.js";
 import { on, post } from "./channel.js";
-import { isRecentExpired, isSystemRecord, stubTitle, TRASH_KEEP } from "./lifecycle.js";
+import { isRecentExpired, isSystemRecord, TRASH_KEEP } from "./lifecycle.js";
 import { emptySettings, joinCopies, mergeSettings, readSettings } from "./spellsettings.js";
 
 /** @typedef {import("../storage/idb.js").BufferRecord} BufferRecord */
-/** @typedef {import("../storage/idb.js").RemoteStub} RemoteStub */
 
 /**
- * What a device does with a space (architecture.md §25, §27): 'tab' takes the
- * notes and opens them in main, 'list' keeps a title stub until a click,
- * undefined is a space this device is not a member of.
+ * What a device does with a space (architecture.md §25, §27): 'tab' opens
+ * new remote notes as tabs in main, 'list' keeps them in the space drawer
+ * (still storing full bodies locally), undefined is a space this device is
+ * not a member of.
  * @typedef {'tab' | 'list' | undefined} SpaceMode
  */
 
@@ -318,13 +315,6 @@ export function createDocStore({
   // Same "log once, not once per keystroke" reason as diskFailed.
   /** @type {Set<string>} */
   const encodeSkipped = new Set();
-  /**
-   * The From server stubs (architecture.md §25), by document id. Every window
-   * loads them at start and follows the `remote` messages; the sync leader
-   * writes them.
-   * @type {Map<string, RemoteStub>}
-   */
-  const remotes = new Map();
   const events = new EventTarget();
   /** @type {string | null} */
   let activeId = null;
@@ -385,101 +375,6 @@ export function createDocStore({
       record.file && !record.file.unwritten ? withoutBody(record) : record;
     await putBuffer(row);
     postBuffer(row);
-    // A stub dies the moment a record with its id exists here (§25).
-    // createFromChange removes it already; this catches every other door a
-    // record can come in by, so the sidebar never lists a note twice.
-    if (remotes.has(record.id)) await dropRemote(record.id);
-  }
-
-  // ---- From server stubs (architecture.md §25) -----------------------------
-
-  /** @param {RemoteStub} stub */
-  async function putStub(stub) {
-    remotes.set(stub.id, stub);
-    await putRemote(stub);
-    post("remote", { stub });
-    emit("change");
-  }
-
-  /** Remove one stub, if there is one. @param {string} id */
-  async function dropRemote(id) {
-    if (!remotes.has(id)) return;
-    remotes.delete(id);
-    await deleteRemote(id);
-    post("remote-deleted", { id });
-    emit("change");
-  }
-
-  /** Remove every stub of one space (it turned Not here). @param {string} space */
-  async function forgetRemotes(space) {
-    for (const stub of [...remotes.values()]) {
-      if (stub.space === space) await dropRemote(stub.id);
-    }
-  }
-
-  /** The stubs for the sidebar, newest first. @returns {RemoteStub[]} */
-  function remoteList() {
-    return [...remotes.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-  }
-
-  on("remote", ({ stub }) => {
-    remotes.set(stub.id, stub);
-    emit("change");
-  });
-
-  on("remote-deleted", ({ id }) => {
-    if (remotes.delete(id)) emit("change");
-  });
-
-  /**
-   * Build a `RemoteStub` from a pulled text `change`, unsealing `meta.sealed`
-   * when unlocked. Shared between `applyStub` and `applyRemoteBatch`.
-   * @param {Change} change @param {string} space
-   * @returns {Promise<RemoteStub>}
-   */
-  async function buildStub(change, space) {
-    const meta = change.meta || {};
-    const sealed = meta.sealed ? await unseal(meta.sealed) : null;
-    // The title travels sealed (§27); PIN-locked notes never leak their first
-    // line onto a stub (§28). A note from before §27 is plain text and falls
-    // back to its own first line.
-    const title = sealed
-      ? stubTitle({ title: sealed.title, line: sealed.line, pin: sealed.pin })
-      : meta.enc
-        ? ""
-        : firstLineTitle(change.content ?? "");
-    /** @type {RemoteStub} */
-    const stub = {
-      id: change.docId,
-      space,
-      title,
-      rev: change.rev,
-      updatedAt: change.clientTime || Date.now(),
-    };
-    if (sealed?.pin) stub.pin = true;
-    if (meta.enc) {
-      stub.enc = true;
-      stub.spaceSeq = meta.enc.spaceSeq ?? 0;
-    }
-    // Locked: the title opens at the next unlock (unsealPending).
-    if (meta.sealed && !sealed) stub.sealed = meta.sealed;
-    return stub;
-  }
-
-  /**
-   * A pulled change for a document this device does not hold, in a `list`
-   * space: keep its title, drop its text (§25). The text stays on the server
-   * until a click fetches it (remote.open).
-   * @param {Change} change @param {string} space
-   */
-  async function applyStub(change, space) {
-    const existing = remotes.get(change.docId);
-    // Same rule as the echo test of applyRemote: a cursor reset re-delivers
-    // older rows, and they must not bring back an older title.
-    if (existing && change.rev <= existing.rev) return;
-    if (change.kind !== "text") return dropRemote(change.docId);
-    const stub = await buildStub(change, space);
-    await putStub(stub);
   }
 
   /** @param {BufferRecord} record @returns {BufferRecord} */
@@ -616,46 +511,6 @@ export function createDocStore({
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  // Spaces currently being abandoned by loseSpace() so an async dissolve
-  // cannot demote their notes into stubs while loseSpace trashes them (§28).
-  /** @type {Set<string>} */
-  const losingSpaces = new Set();
-
-  /**
-   * Drop a clean closed `Titles only` synced record back down to a RemoteStub
-   * (§28). Persists the stub BEFORE deleting the buffer record so a crash in
-   * between never hides the note. Never leaks a PIN-locked note's first line.
-   * @param {BufferRecord} record
-   * @returns {Promise<boolean>}
-   */
-  async function demoteToStub(record) {
-    if (!record || !isDocument(record) || !record.sync) return false;
-    materialize(record.id);
-    if (record.sync.dirty || record.sync.rev <= 0 || record.sync.tombstone) return false;
-    if (record.file || record.trashedAt) return false;
-    if (workspaces.openSet().has(record.id)) return false;
-    const space = spaceOf(record);
-    if (losingSpaces.has(space) || spaces.modeOf(space) !== "list") return false;
-    const line = record.enc ? record.firstLine : firstLineTitle(record.content);
-    /** @type {RemoteStub} */
-    const stub = {
-      id: record.id,
-      space,
-      title: stubTitle({ title: record.title, line, pin: record.pin }),
-      rev: record.sync.rev,
-      updatedAt: record.updatedAt || Date.now(),
-    };
-    if (record.pin) stub.pin = true;
-    if (record.enc) {
-      stub.enc = true;
-      stub.spaceSeq = record.enc.spaceSeq ?? 0;
-    }
-    if (record.sealed) stub.sealed = record.sealed;
-    await putStub(stub);
-    await forget(record.id);
-    return true;
-  }
-
   // ---- Trash & Recent expiry (architecture.md §22, §28) -------------------
 
   /** The trashed documents, newest first. */
@@ -777,64 +632,6 @@ export function createDocStore({
     await persist({ ...record });
     await closeHere(id);
     return true;
-  }
-
-  /**
-   * Trash an unopened `Titles only` server stub (§28). Online: fetches the doc
-   * first so this device keeps a 30-day Trash copy, then queues a `deleted`
-   * tombstone and drops the stub. Offline: refuses so content is not lost.
-   * @param {string} id
-   * @param {(id: string) => Promise<Change>} fetchDoc
-   * @returns {Promise<{ok: boolean, space?: string, alreadyGone?: boolean, reason?: string}>}
-   */
-  async function trashRemoteStub(id, fetchDoc) {
-    const stub = remotes.get(id);
-    if (!stub) return { ok: false, reason: "missing" };
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
-      return { ok: false, reason: "offline" };
-    }
-    let change;
-    try {
-      change = await fetchDoc(id);
-    } catch (err) {
-      if (/** @type {any} */ (err)?.status === 404) {
-        await dropRemote(id);
-        return { ok: true, alreadyGone: true, space: stub.space };
-      }
-      return { ok: false, reason: "offline" };
-    }
-    if (change.kind !== "text") {
-      await dropRemote(id);
-      return { ok: true, alreadyGone: true, space: stub.space };
-    }
-    if (buffers.has(id)) {
-      const ok = await trashBuffer(id);
-      return { ok, space: stub.space };
-    }
-    const space = change.space ?? stub.space;
-    const now = Date.now();
-    /** @type {BufferRecord} */
-    const record = {
-      id: change.docId,
-      content: change.content ?? "",
-      createdAt: change.clientTime || now,
-      updatedAt: now,
-      trashedAt: now,
-      originSpace: space,
-      sync: {
-        rev: change.rev,
-        dirty: true,
-        space,
-        tombstone: "deleted",
-        priorDirty: false,
-      },
-    };
-    applyMeta(record, change.meta || {}, await unseal(change.meta?.sealed));
-    buffers.set(record.id, record);
-    // persist() drops the stub with this id automatically.
-    await persist({ ...record });
-    emit("change");
-    return { ok: true, space };
   }
 
   /**
@@ -1055,10 +852,7 @@ export function createDocStore({
     }
     if (puts.length > 0) {
       await putBuffersBatch({ puts });
-      for (const row of puts) {
-        postBuffer(row);
-        if (remotes.has(row.id)) await dropRemote(row.id);
-      }
+      for (const row of puts) postBuffer(row);
     }
   }
 
@@ -1091,10 +885,7 @@ export function createDocStore({
     }
     if (puts.length > 0) {
       await putBuffersBatch({ puts });
-      for (const row of puts) {
-        postBuffer(row);
-        if (remotes.has(row.id)) await dropRemote(row.id);
-      }
+      for (const row of puts) postBuffer(row);
     }
     if (changed) emit("change");
   }
@@ -2225,15 +2016,14 @@ export function createDocStore({
   }
 
   /**
-   * Every encrypted note and "Titles only" stub, by id: what a change of the
-   * passphrase switch encrypts again for the new keys (architecture.md §27,
-   * keyring.rekeyIds), and what still exists of that list later.
+   * Every encrypted note, by id: what a change of the passphrase switch
+   * encrypts again for the new keys (architecture.md §27, keyring.rekeyIds),
+   * and what still exists of that list later.
    * @returns {Set<string>}
    */
   function encryptedIds() {
     const ids = new Set();
     for (const record of buffers.values()) if (isDocument(record) && record.enc) ids.add(record.id);
-    for (const stub of remotes.values()) if (stub.enc) ids.add(stub.id);
     return ids;
   }
 
@@ -2966,7 +2756,7 @@ export function createDocStore({
 
   /**
    * After an unlock: the sealed meta that arrived while this device was
-   * locked opens now, for records and for stubs (§27).
+   * locked opens now (§27).
    */
   async function unsealPending() {
     for (const record of [...buffers.values()]) {
@@ -2975,20 +2765,6 @@ export function createDocStore({
       if (!fields) continue;
       applyMeta(record, { enc: record.enc, sealed: record.sealed }, fields);
       await persist({ ...record });
-    }
-    for (const stub of [...remotes.values()]) {
-      if (!stub.sealed) continue;
-      const fields = await unseal(stub.sealed);
-      if (!fields) continue;
-      /** @type {RemoteStub} */
-      const next = {
-        ...stub,
-        title: stubTitle({ title: fields.title, line: fields.line, pin: fields.pin }),
-      };
-      if (fields.pin) next.pin = true;
-      else delete next.pin;
-      delete next.sealed;
-      await putStub(next);
     }
     emit("change");
   }
@@ -3084,9 +2860,6 @@ export function createDocStore({
     if (!record.sync.dirty) delete record.sync.rewrap;
     await persist({ ...record });
     emit("change");
-    // A closed Titles only note that was dirty at close/dissolve time drops
-    // its local body back to a stub once its final push lands (§28).
-    if (!record.sync.dirty) await demoteToStub(record);
   }
 
   /**
@@ -3486,16 +3259,20 @@ export function createDocStore({
 
   /**
    * Which live window should apply a pulled change: the buffer's owner, a live
-   * Space Window for the note's space, or main for a document nobody has yet.
-   * null means this one.
+   * Space Window for the note's space, or main for a new note in an "Open as
+   * tabs" space. Unknown notes in "Keep in drawer" ("list") spaces without a
+   * live Space Window return null so the leader stores them closed.
+   * null means this window.
    * @param {string} id @param {BufferRecord | undefined} record @param {RecordMeta} meta
-   * @param {string | null} spaceWin
+   * @param {string | null} spaceWin @param {string} [space]
    */
-  async function routeTarget(id, record, meta, spaceWin) {
+  async function routeTarget(id, record, meta, spaceWin, space) {
     // No window owns a system record: the window that pulled it applies it.
     if (id === KEYRING_ID || id === SETTINGS_ID) return null;
     const owner = workspaces.ownerOf(id);
-    const target = owner ?? (record ? null : spaceWin ?? MAIN_WORKSPACE);
+    const unknownTarget =
+      spaceWin ?? (space && spaces.modeOf(space) === "list" ? null : MAIN_WORKSPACE);
+    const target = owner ?? (record ? null : unknownTarget);
     if (!target || target === workspaces.id) return null;
     return (await workspaces.liveSet()).has(target) ? target : null;
   }
@@ -3566,22 +3343,17 @@ export function createDocStore({
 
     const spaceWin = isSystem ? null : await liveSpaceWindow(space);
 
-    // An unknown document outside an Open as tab space becomes a stub (§25),
-    // unless a live Space Window currently owns that space (§28). Decided
-    // before routing: the stubs belong to the leader, and no window owns id.
     if (!record && !isSystem) {
       const mode = spaces.modeOf(space);
       if (mode === undefined || change.kind !== "text") {
         // Not a space of this device (the note moved away, §27), or a
-        // tombstone for an unknown id: nothing is stored. A stub with this
-        // id is stale either way.
-        return dropRemote(id);
+        // tombstone for an unknown id: nothing is stored.
+        return;
       }
-      if (mode === "list" && !spaceWin) return applyStub(change, space);
     }
 
     if (!options.local) {
-      const target = await routeTarget(id, record, meta, spaceWin);
+      const target = await routeTarget(id, record, meta, spaceWin, space);
       if (target && (await deliverRemote(target, change))) return;
     }
     // The keyring is never a stub and never detached by space: every device
@@ -3640,9 +3412,12 @@ export function createDocStore({
     }
 
     if (!record) {
-      // A document that arrives from sync opens in a live Space Window if one
-      // owns its space, else in the main workspace (§14, §28).
-      await createFromChange(change, spaceWin ?? MAIN_WORKSPACE);
+      // Open in a live Space Window if one owns its space, or in main when the
+      // space uses "Open as tabs". "Keep in drawer" ("list") stores the full
+      // note closed in the drawer without adding a tab.
+      const mode = spaces.modeOf(space);
+      const targetWs = spaceWin ?? (mode === "tab" ? MAIN_WORKSPACE : null);
+      await createFromChange(change, targetWs);
       return;
     }
 
@@ -3711,23 +3486,22 @@ export function createDocStore({
         await workspaces.addTab(id, spaceWin);
       } else if (spaces.modeOf(revivedSpace) === "tab") {
         await workspaces.addTab(id, MAIN_WORKSPACE);
-      } else {
-        await demoteToStub(record);
       }
+      // In "Keep in drawer" ("list") mode without a live Space Window, the
+      // revived note stays closed in the space drawer with its full body.
     }
   }
 
   /**
    * A synced record from a server row this device has no record for: the
-   * unknown-id branch of applyRemote, and remote.open's click on a From
-   * server stub (§25), which passes its own window instead of main.
-   * @param {Change} change @param {string} ws The workspace that gets the tab.
+   * unknown-id branch of applyRemote. When `ws` is null or omitted ("Keep in
+   * drawer" without a live Space Window), stores the full closed note with no
+   * tab.
+   * @param {Change} change @param {string | null} [ws] The workspace that gets the tab.
    * @returns {Promise<BufferRecord>}
    */
-  async function createFromChange(change, ws) {
+  async function createFromChange(change, ws = null) {
     const id = change.docId;
-    // A pull can land between the click's fetch and this call; a second
-    // record for one id would split the buffer's one writer in two.
     const existing = buffers.get(id);
     if (existing) return existing;
     if (change.content === null || change.content === undefined) {
@@ -3745,57 +3519,36 @@ export function createDocStore({
     };
     applyMeta(created, change.meta || {}, await unseal(change.meta?.sealed));
     buffers.set(id, created);
-    // persist() also removes the stub with this id (§25).
     await persist({ ...created });
-    await workspaces.addTab(id, ws);
+    if (ws) await workspaces.addTab(id, ws);
     emit("change");
     return created;
   }
 
   /**
-   * Apply a page of pulled `/api/changes` rows, committing new tabs and stubs
-   * in one IndexedDB transaction per batch (`applySyncBatch`) and emitting
-   * `"change"` once per page instead of 200-400 times (H4). When a `?content=0`
-   * Titles-only pull hits an existing local buffer (or a legacy unsealed row,
-   * or a Space Window opened mid-flight), fetches its full revision via
-   * `fetchDoc` before applying so local text is never wiped (S3).
+   * Apply a page of pulled `/api/changes` rows, committing new records and
+   * workspace tab additions in one IndexedDB transaction per batch
+   * (`applySyncBatch`) and emitting `"change"` once per page instead of
+   * 200-400 times (H4).
    * @param {Change[]} changes
-   * @param {{fetchDoc?: (id: string) => Promise<Change>}} [opts]
    */
-  async function applyRemoteBatch(changes, { fetchDoc } = {}) {
+  async function applyRemoteBatch(changes) {
     if (!Array.isArray(changes) || changes.length === 0) return;
 
-    // Stage fast-path creations and stub updates in local maps until IndexedDB
-    // commits. Mutating `buffers`, `remotes`, or `workspaces` before `fetchDoc`
-    // and `applySyncBatch` succeed would leave unpersisted `rev`s in memory if a
-    // page fails mid-way, causing the retry from the old cursor to skip them.
+    // Stage fast-path creations in local maps until IndexedDB commits.
+    // Mutating `buffers` or `workspaces` before `applySyncBatch` succeeds
+    // would leave unpersisted `rev`s in memory if a page fails mid-way,
+    // causing the retry from the old cursor to skip them.
     /** @type {Map<string, BufferRecord>} */
     const stagedBuffers = new Map();
-    /** @type {Map<string, RemoteStub>} */
-    const stagedRemotes = new Map();
-    /** @type {Set<string>} */
-    const stagedDeleteRemotes = new Set();
     /** @type {Map<string, string[]>} */
     const stagedTabsByWs = new Map();
 
     /** @param {string} id */
     const effectiveBuffer = (id) => stagedBuffers.get(id) ?? buffers.get(id);
-    /** @param {string} id */
-    const effectiveRemote = (id) =>
-      stagedDeleteRemotes.has(id) ? undefined : (stagedRemotes.get(id) ?? remotes.get(id));
-    /** @param {string} id */
-    const stageDropRemote = (id) => {
-      stagedRemotes.delete(id);
-      if (remotes.has(id)) stagedDeleteRemotes.add(id);
-    };
 
     const flushStaged = async () => {
-      if (
-        stagedBuffers.size === 0 &&
-        stagedRemotes.size === 0 &&
-        stagedDeleteRemotes.size === 0 &&
-        stagedTabsByWs.size === 0
-      ) {
+      if (stagedBuffers.size === 0 && stagedTabsByWs.size === 0) {
         return;
       }
       for (const [id, created] of stagedBuffers) {
@@ -3812,23 +3565,17 @@ export function createDocStore({
       }
       const putWorkspaces = preparedWorkspaces.map((p) => p.record);
       const committedBuffers = [...stagedBuffers.values()];
-      const putBuffers = committedBuffers.map((b) => ({ ...b }));
-      const putRemotes = [...stagedRemotes.values()];
-      const deleteRemotes = [...stagedDeleteRemotes];
+      const putBuffers = committedBuffers.map((b) =>
+        b.file && !b.file.unwritten ? withoutBody(b) : { ...b }
+      );
 
-      await applySyncBatch({ putBuffers, putRemotes, deleteRemotes, putWorkspaces });
+      await applySyncBatch({ putBuffers, putWorkspaces });
 
       stagedBuffers.clear();
-      stagedRemotes.clear();
-      stagedDeleteRemotes.clear();
       stagedTabsByWs.clear();
 
       for (const created of committedBuffers) buffers.set(created.id, created);
-      for (const id of deleteRemotes) remotes.delete(id);
-      for (const stub of putRemotes) remotes.set(stub.id, stub);
       for (const row of putBuffers) postBuffer(row);
-      for (const stub of putRemotes) post("remote", { stub });
-      for (const id of deleteRemotes) post("remote-deleted", { id });
       for (const prep of preparedWorkspaces) {
         await workspaces.commitPreparedWorkspace(prep);
       }
@@ -3846,7 +3593,7 @@ export function createDocStore({
       return spaceWindows.get(space) ?? null;
     };
 
-    for (let change of changes) {
+    for (const change of changes) {
       if (!change || !change.docId) continue;
       const id = change.docId;
       const record = effectiveBuffer(id);
@@ -3868,78 +3615,43 @@ export function createDocStore({
 
       const spaceWin = await cachedSpaceWin(space);
 
-      // Fast path 1: unknown id in a `list` space (or non-text/non-member) -> stub ops.
       if (!record && !isSystem) {
         const mode = spaces.modeOf(space);
         if (mode === undefined || change.kind !== "text") {
-          if (effectiveRemote(id)) stageDropRemote(id);
           continue;
         }
-        if (mode === "list" && !spaceWin) {
-          const existingStub = effectiveRemote(id);
-          if (existingStub && change.rev <= existingStub.rev) continue;
-          if (
-            (change.content === null || change.content === undefined) &&
-            !meta.enc &&
-            !meta.sealed &&
-            fetchDoc
-          ) {
-            change = await fetchDoc(id);
-            if (change.kind !== "text") {
-              if (effectiveRemote(id)) stageDropRemote(id);
-              continue;
-            }
-          }
-          const stub = await buildStub(change, space);
-          stagedDeleteRemotes.delete(id);
-          stagedRemotes.set(id, stub);
-          continue;
-        }
-
-        // Fast path 2: brand-new synced text record owned by this window.
-        const targetWs = spaceWin ?? MAIN_WORKSPACE;
-        const routed = await routeTarget(id, undefined, meta, spaceWin);
-        if (!routed) {
-          if ((change.content === null || change.content === undefined) && fetchDoc) {
-            change = await fetchDoc(id);
-            if (change.kind !== "text") continue;
-          }
-          if (change.content !== null && change.content !== undefined) {
-            /** @type {BufferRecord} */
-            const created = {
-              id,
-              content: change.content,
-              createdAt: Date.now(),
-              updatedAt: change.clientTime || Date.now(),
-              sync: { rev: change.rev, dirty: false, space: change.space ?? DEFAULT_SPACE },
-            };
-            applyMeta(created, change.meta || {}, await unseal(change.meta?.sealed));
-            stagedBuffers.set(id, created);
-            if (effectiveRemote(id)) stageDropRemote(id);
+        // Fast path: brand-new synced text record handled by this window.
+        // "Keep in drawer" ("list") without a live Space Window stores the full
+        // note closed without adding a tab.
+        const targetWs = spaceWin ?? (mode === "tab" ? MAIN_WORKSPACE : null);
+        const routed = await routeTarget(id, undefined, meta, spaceWin, space);
+        if (!routed && change.content !== null && change.content !== undefined) {
+          /** @type {BufferRecord} */
+          const created = {
+            id,
+            content: change.content,
+            createdAt: Date.now(),
+            updatedAt: change.clientTime || Date.now(),
+            sync: { rev: change.rev, dirty: false, space: change.space ?? DEFAULT_SPACE },
+          };
+          applyMeta(created, change.meta || {}, await unseal(change.meta?.sealed));
+          stagedBuffers.set(id, created);
+          if (targetWs) {
             let wsTabs = stagedTabsByWs.get(targetWs);
             if (!wsTabs) {
               wsTabs = [];
               stagedTabsByWs.set(targetWs, wsTabs);
             }
             wsTabs.push(id);
-            continue;
           }
+          continue;
         }
       }
 
       // Complex or existing-record case (keyring, conflict, tombstone, routed
-      // window, or open note in a `?content=0` space): flush staged batch
-      // first so seq ordering holds, fetch missing text body if needed, and
-      // delegate to applyRemote.
+      // window): flush staged batch first so seq ordering holds, then delegate
+      // to applyRemote.
       await flushStaged();
-      if (
-        change.kind === "text" &&
-        (change.content === null || change.content === undefined) &&
-        spaces.modeOf(space) !== undefined &&
-        fetchDoc
-      ) {
-        change = await fetchDoc(id);
-      }
       await applyRemote(change);
     }
 
@@ -3966,32 +3678,25 @@ export function createDocStore({
     for (const record of buffers.values()) {
       if (record.sync && !isSystemRecord(record)) held.add(spaceOf(record));
     }
-    for (const stub of remotes.values()) held.add(stub.space);
     return held;
   }
 
   async function loseSpace(space) {
-    losingSpaces.add(space);
-    try {
-      // Dissolve any dedicated Space Window FIRST (with `silent: true`) so
-      // `isDissolved` stops it from writing its workspace record back during
-      // `trashNote`, while keeping the window alive until the loop finishes in
-      // case the Space Window itself is the sync leader (§28).
-      const owner = workspaces.spaceOwner(space);
-      if (owner) await workspaces.dissolve(owner, { silent: true });
-      for (const record of [...buffers.values()]) {
-        // The keyring's space is received by every device, always.
-        if (!record.sync || isSystemRecord(record) || spaceOf(record) !== space) continue;
-        await trashNote(record.id);
-      }
-      await forgetRemotes(space);
-      emit("change");
-      if (owner) {
-        if (owner === workspaces.id) emit("space-window-close", { id: owner });
-        else post("close-window", { ws: owner });
-      }
-    } finally {
-      losingSpaces.delete(space);
+    // Dissolve any dedicated Space Window FIRST (with `silent: true`) so
+    // `isDissolved` stops it from writing its workspace record back during
+    // `trashNote`, while keeping the window alive until the loop finishes in
+    // case the Space Window itself is the sync leader (§28).
+    const owner = workspaces.spaceOwner(space);
+    if (owner) await workspaces.dissolve(owner, { silent: true });
+    for (const record of [...buffers.values()]) {
+      // The keyring's space is received by every device, always.
+      if (!record.sync || isSystemRecord(record) || spaceOf(record) !== space) continue;
+      await trashNote(record.id);
+    }
+    emit("change");
+    if (owner) {
+      if (owner === workspaces.id) emit("space-window-close", { id: owner });
+      else post("close-window", { ws: owner });
     }
   }
 
@@ -4047,83 +3752,6 @@ export function createDocStore({
     const tabs = [...new Set([...claimed, ...closed])];
     if (tabs.length) await clearClosedAt(tabs);
     return tabs;
-  }
-
-  /**
-   * Populate a newly opened Space Window with remaining remote stubs of `space`
-   * after `store.start()` without blocking startup or hanging on a stalled
-   * request (§28). Runs once on initial creation (`initSpace`), never on reload.
-   * @param {string} space
-   * @param {(id: string) => Promise<Change>} fetchDoc
-   * @param {{initialBlankId?: string | null}} [opts]
-   * @returns {Promise<{fetched: number, failed: number}>}
-   */
-  async function fetchSpaceStubs(space, fetchDoc, { initialBlankId = null } = {}) {
-    const stubs = [...remotes.values()].filter((s) => s.space === space);
-    let fetched = 0;
-    let failed = 0;
-    let blankDropped = false;
-
-    /** @param {string} addedId */
-    const dropInitialBlankIfUntouched = async (addedId) => {
-      const explicit = !blankDropped ? initialBlankId : null;
-      if (explicit && explicit !== addedId) blankDropped = true;
-      await dropInitialSpaceBlank(addedId, explicit);
-    };
-
-    for (const stub of stubs) {
-      if (workspaces.isDissolved) break;
-      if (buffers.has(stub.id)) {
-        await dropRemote(stub.id);
-        const existing = buffers.get(stub.id);
-        if (existing && !existing.trashedAt && workspaces.ownerOf(stub.id) === null) {
-          delete existing.closedAt;
-          await persist({ ...existing });
-          await workspaces.addTab(stub.id);
-          await dropInitialBlankIfUntouched(stub.id);
-          emit("change");
-        }
-        continue;
-      }
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        failed++;
-        continue;
-      }
-      try {
-        const change = await Promise.race([
-          fetchDoc(stub.id),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error("space stub fetch timeout")), 8000)
-          ),
-        ]);
-        if (change.kind !== "text") {
-          await dropRemote(stub.id);
-          continue;
-        }
-        if (!buffers.has(change.docId)) {
-          await createFromChange(change, workspaces.id);
-          fetched++;
-          await dropInitialBlankIfUntouched(change.docId);
-        } else {
-          const existing = buffers.get(change.docId);
-          if (existing && !existing.trashedAt && workspaces.ownerOf(change.docId) === null) {
-            delete existing.closedAt;
-            await persist({ ...existing });
-            await workspaces.addTab(change.docId);
-            await dropInitialBlankIfUntouched(change.docId);
-            emit("change");
-          }
-        }
-      } catch (err) {
-        if (/** @type {any} */ (err)?.status === 404) {
-          await dropRemote(stub.id);
-        } else {
-          console.log("[vrtti] space window fetch failed", stub.id, err);
-          failed++;
-        }
-      }
-    }
-    return { fetched, failed };
   }
 
   /**
@@ -4307,38 +3935,6 @@ export function createDocStore({
     if (!opts.mineOnly) post("seal-synced", {});
   }
   on("seal-synced", () => void sealSynced({ mineOnly: true }));
-
-  /**
-   * A note this device holds as a title only, encrypted again for the
-   * current members of its space (architecture.md §27): its text and its
-   * sealed meta, for the sync client to push. null when this device cannot
-   * read it or does not know the members.
-   * @param {Change} change The note as the server has it.
-   * @returns {Promise<{content: string, meta: RecordMeta} | null>}
-   */
-  async function rewrapChange(change) {
-    const meta = change.meta || {};
-    const space = change.space ?? "";
-    const members = spaces.recipients(space);
-    if (!meta.enc || typeof change.content !== "string" || !members.length) return null;
-    try {
-      /** @type {import("../storage/idb.js").EncMeta} */
-      const enc = { v: 1, preset: "space", spaceSeq: spaces.logSeq(space) };
-      const text = await codec.decode(change.content, meta.enc, keyring);
-      /** @type {RecordMeta} */
-      const out = { kind: meta.kind === "keyring" ? "keyring" : "scratch", enc };
-      // A note encrypted before §27 has no sealed meta: the server dropped
-      // its readable title (the migration). The first line is its title
-      // now, as for any note with no title of its own.
-      const fields = meta.sealed
-        ? await codec.decode(meta.sealed, enc, keyring)
-        : JSON.stringify({ line: firstLineTitle(text), origin: change.deviceId ?? "" });
-      out.sealed = await codec.encode(fields, enc, keyring, members);
-      return { content: await codec.encode(text, enc, keyring, members), meta: out };
-    } catch {
-      return null;
-    }
-  }
 
   /**
    * The text and the title of a note for "Back up to a folder" (§27). The
@@ -4803,8 +4399,6 @@ export function createDocStore({
       await persist({ ...record });
     }
     await workspaces.removeTab(id);
-    // Clean closed `Titles only` note drops its local body back to a stub (§28).
-    if (!empty) await demoteToStub(record);
 
     if (id === activeId) {
       // Null first: the next activate() must see no previousId, or the editor
@@ -4854,7 +4448,6 @@ export function createDocStore({
 
   async function load() {
     for (const record of await getAllBuffers()) buffers.set(record.id, record);
-    for (const stub of await getRemotes()) remotes.set(stub.id, stub);
     // Handles come back from IndexedDB with their permission possibly back at
     // "prompt". Nothing prompts here: that needs a user gesture. Nothing is
     // read here either: a file body is read when its tab is shown (§23).
@@ -5015,9 +4608,8 @@ export function createDocStore({
     emit("change");
   });
 
-  // A workspace this window dissolved (its window is gone): discard empty tabs,
-  // stamp closedAt on local tabs, and demote clean Titles only notes back to
-  // stubs so Main stays clean (§14, §28).
+  // A workspace this window dissolved (its window is gone): discard empty tabs
+  // and stamp closedAt on local tabs (§14, §28).
   workspaces.events.addEventListener("dissolved", (event) => {
     const tabs = /** @type {CustomEvent} */ (event).detail?.tabs ?? [];
     void finishDissolve(tabs);
@@ -5034,7 +4626,6 @@ export function createDocStore({
         record.closedAt = Date.now();
         await persist({ ...record });
       }
-      await demoteToStub(record);
     }
   }
 
@@ -5106,12 +4697,9 @@ export function createDocStore({
     restore,
     trashBuffer,
     deleteForever,
-    trashRemoteStub,
     expireOldRecent,
     emptyOldTrash,
-    demoteToStub,
     claimSpaceTabs,
-    fetchSpaceStubs,
     releaseTabs,
     clearClosedAt,
     putSystemRecord,
@@ -5162,7 +4750,6 @@ export function createDocStore({
       const record = buffers.get(id);
       return Boolean(record && isPinLocked(record));
     },
-    rewrapChange,
     // Exported for the sync client (architecture.md §13.6): a pull that meets
     // a dirty local record forks it before it adopts the incoming one.
     forkConflict,
@@ -5175,10 +4762,6 @@ export function createDocStore({
     applyRemoteBatch,
     /** @param {string} space */
     hasLiveSpaceWindow: (space) => liveSpaceWindow(space).then(Boolean),
-    // From server (architecture.md §25).
-    remotes: remoteList,
-    dropRemote,
-    forgetRemotes,
     loseSpace,
     heldSpaces,
     createFromChange,

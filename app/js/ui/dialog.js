@@ -367,7 +367,7 @@ export function showBusy(message) {
 }
 
 const SPACE_MODES = [
-  { value: "list", label: "Titles only" },
+  { value: "list", label: "Keep in drawer" },
   { value: "tab", label: "Open as tabs" },
 ];
 

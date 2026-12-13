@@ -21,7 +21,6 @@ import { onPhoneModeChange, phoneListOpen, phoneMode, watchBack } from "./shell.
 
 /** @typedef {import("../storage/idb.js").BufferRecord} BufferRecord */
 /** @typedef {import("../model/folders.js").Entry} Entry */
-/** @typedef {import("../storage/idb.js").RemoteStub} RemoteStub */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -635,21 +634,6 @@ export function mountSidebar(store, folders, sync, workspaces) {
     return items;
   }
 
-  /** @param {RemoteStub} stub @returns {import("./menu.js").MenuItem[]} */
-  function stubMenu(stub) {
-    return [
-      { label: "Open", icon: "open", act: () => open(() => run("remote.open", stub.id)) },
-      { separator: true },
-      {
-        label: "Move to trash",
-        icon: "trash",
-        danger: true,
-        hint: "Trashed for everyone in " + stub.space + " · 30 days",
-        act: () => run("remote.trash", stub.id),
-      },
-    ];
-  }
-
   /** @param {BufferRecord} record @returns {import("./menu.js").MenuItem[]} */
   function trashMenu(record) {
     /** @type {import("./menu.js").MenuItem[]} */
@@ -1017,69 +1001,6 @@ export function mountSidebar(store, folders, sync, workspaces) {
       if (dropped) return;
       open(() => run(closable ? "buffer.activate" : "buffer.reopen", record.id));
     });
-    return li;
-  }
-
-  /**
-   * Unopened Titles-only stub row (§25, §28). Its own builder, not a mode of
-   * makeRow: a stub has no BufferRecord in IndexedDB. PIN-locked stubs without
-   * an explicit user title show 🔒 and "Locked note" (never a first line).
-   * @param {RemoteStub} stub
-   */
-  function makeStubRow(stub) {
-    const li = document.createElement("li");
-    li.className = "buffer-row stub-row";
-    keyboardRow(li);
-    li.dataset.id = stub.id;
-    li.title = stub.space + " · on the server. Click to open it here.";
-    spaceBar(li, stub.space);
-
-    if (stub.pin) {
-      const mark = document.createElement("span");
-      mark.className = "buffer-mark";
-      mark.textContent = "🔒";
-      mark.title = "Locked with the PIN";
-      li.appendChild(mark);
-    }
-
-    const title = document.createElement("span");
-    title.className = "buffer-title";
-    // A title this device could not open yet (locked) or a PIN-locked stub
-    // without an explicit user title never shows a first line (§27, §28).
-    title.textContent = stub.title || (stub.pin ? "Locked note" : stub.enc ? "encrypted" : "untitled");
-    li.appendChild(title);
-
-    // Phone Mode B marks unopened server stubs with a quiet "server" tag;
-    // app.css hides `.buffer-tag` outside `html.phone`.
-    const tag = document.createElement("span");
-    tag.className = "buffer-tag";
-    tag.textContent = "server";
-    li.appendChild(tag);
-
-    const more = document.createElement("button");
-    more.className = "buffer-more";
-    more.type = "button";
-    more.textContent = "⋯";
-    more.title = "More";
-    more.setAttribute("aria-haspopup", "menu");
-    more.addEventListener("click", (event) => {
-      event.stopPropagation();
-      openMenu(more, stubMenu(stub));
-    });
-    li.appendChild(more);
-
-    const trashBtn = document.createElement("button");
-    trashBtn.className = "buffer-trash";
-    trashBtn.type = "button";
-    trashBtn.appendChild(makeTrashIcon());
-    trashBtn.title = "Move to trash";
-    trashBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      run("remote.trash", stub.id);
-    });
-    li.appendChild(trashBtn);
-
-    li.addEventListener("click", () => open(() => run("remote.open", stub.id)));
     return li;
   }
 
@@ -1649,44 +1570,35 @@ export function mountSidebar(store, folders, sync, workspaces) {
   }
 
   /**
-   * Collect all non-empty space sections (closed local copies + server stubs).
+   * Collect all non-empty space sections from closed space buffers.
    * Empty spaces hide from the bottom bar (§28).
    */
   function collectSpaceSections() {
-    const allStubs = store.remotes();
     /** @type {string[]} */
     const names = [];
     for (const s of sync?.mySpaces() ?? []) if (!names.includes(s)) names.push(s);
-    for (const stub of allStubs) if (!names.includes(stub.space)) names.push(stub.space);
     for (const b of store.closedBuffers()) {
       const s = b.sync?.space;
       if (s && !names.includes(s)) names.push(s);
     }
 
-    /** @type {{ space: string, closed: BufferRecord[], stubs: RemoteStub[], count: number }[]} */
+    /** @type {{ space: string, closed: BufferRecord[], count: number }[]} */
     const sections = [];
     for (const space of names) {
       const closed = store.closedSpaceBuffers(space);
-      const stubs = allStubs.filter((s) => s.space === space);
-      const count = closed.length + stubs.length;
-      if (count > 0) sections.push({ space, closed, stubs, count });
+      if (closed.length > 0) sections.push({ space, closed, count: closed.length });
     }
     return sections;
   }
 
   /**
-   * Build combined rows for one space drawer or phone space view, newest first.
-   * @param {{ closed: BufferRecord[], stubs: RemoteStub[] }} sec
+   * Build rows for one space drawer or phone space view, newest first.
+   * @param {{ closed: BufferRecord[] }} sec
    */
   function spaceSectionRows(sec) {
-    /** @type {({ kind: "buf", updatedAt: number, record: BufferRecord } | { kind: "stub", updatedAt: number, stub: RemoteStub })[]} */
-    const entries = [
-      ...sec.closed.map((record) => ({ kind: /** @type {"buf"} */ ("buf"), updatedAt: record.updatedAt || 0, record })),
-      ...sec.stubs.map((stub) => ({ kind: /** @type {"stub"} */ ("stub"), updatedAt: stub.updatedAt || 0, stub })),
-    ].sort((a, b) => b.updatedAt - a.updatedAt);
-    return entries.map((e) =>
-      e.kind === "buf" ? makeRow(e.record, { closable: false }) : makeStubRow(e.stub)
-    );
+    return [...sec.closed]
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .map((record) => makeRow(record, { closable: false }));
   }
 
   /**

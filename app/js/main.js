@@ -671,7 +671,7 @@ async function start() {
         : notice.kind === "join-done"
           ? joinDoneText(notice.spaces)
           : notice.kind === "added"
-            ? (notice.by || "Another device") + " added this device to “" + notice.space + "”. Its notes show as titles."
+            ? (notice.by || "Another device") + " added this device to “" + notice.space + "”. Its notes stay in its drawer."
             : "This device is out of “" + notice.space + "”. Its notes are in the trash here.";
     statusbar.notice(text);
   });
@@ -923,10 +923,10 @@ async function start() {
           },
       spaces,
       hint: spaces.length
-        ? "Titles only lists the notes of a space in its drawer. Open as tabs opens every note."
+        ? "Keep in drawer puts the notes of a space in its drawer. Open as tabs opens every note."
         : pasted
           ? "The invite gives no space. Your other device adds this one to spaces in Settings › Devices."
-          : "A code does not say which spaces this device gets. Their notes show as titles at first.",
+          : "A code does not say which spaces this device gets. Their notes stay in each space drawer at first.",
       newNotes: { hint: "Where the notes that you make on this device go. Local only keeps them on this device." },
     });
     if (!answer) return false;
@@ -1022,7 +1022,7 @@ async function start() {
       // A device in no space can invite too: the new device joins the
       // server, and the grid in Settings › Devices adds it to spaces later.
       const spaces = sync.mySpaces();
-      // Titles only by default: an invite with every space as tabs would open
+      // Keep in drawer by default: an invite with every space as tabs would open
       // every note on the new device at its first sync.
       const answer = await askInvite({
         title: "Invite a device",
@@ -1037,7 +1037,7 @@ async function start() {
         spaces: spaces.map((id) => ({ id, mode: "list", checked: true })),
         hint:
           (spaces.length
-            ? "The new device gets the spaces you tick. Titles only lists their notes in the drawer of the space; " +
+            ? "The new device gets the spaces you tick. Keep in drawer puts their notes in the drawer of the space; " +
               "Open as tabs opens every note. The new device can change the modes. "
             : "") + "With no space ticked, the device joins the server only. Add it to spaces later in “Space access”.",
       });
@@ -1528,30 +1528,6 @@ async function start() {
     },
   });
   register({
-    id: "remote.trash",
-    title: "Move server note to trash",
-    run: async (id) => {
-      if (!id || !sync.isConfigured) return false;
-      const stub = store.remotes().find((s) => s.id === id);
-      if (!stub) return false;
-      if (stub.pin && !pin.isOpen && !(await pin.allow("Moving a locked note needs the PIN"))) {
-        return false;
-      }
-      if (keyring.isSetUp && !keyring.isUnlocked && !(await run("crypto.unlock"))) {
-        return false;
-      }
-      const result = await store.trashRemoteStub(id, (docId) => sync.fetchDoc(docId));
-      if (!result.ok) {
-        if (result.reason === "offline") {
-          statusbar.notice("offline: cannot trash unopened server note");
-        }
-        return false;
-      }
-      statusbar.notice(result.alreadyGone ? "already removed on server" : "moved to trash");
-      return true;
-    },
-  });
-  register({
     id: "sync.now",
     title: "Sync now",
     run: () => sync.syncNow(),
@@ -1573,42 +1549,6 @@ async function start() {
     },
   });
   // Spaces (architecture.md §25).
-  register({
-    id: "remote.open",
-    title: "Open a note from the server",
-    // A click on a From server stub: fetch the note now, open it in THIS
-    // window (not main, where a pulled note goes), and sync it from then on.
-    run: async (id) => {
-      if (!id || !sync.isConfigured) return false;
-      let change;
-      try {
-        change = await sync.fetchDoc(id);
-      } catch (err) {
-        // Gone from the server: the title is all that was left of it.
-        if (/** @type {any} */ (err)?.status === 404) await store.dropRemote(id);
-        else {
-          console.log("[vrtti] fetching a server note failed", id, err);
-          statusbar.notice("could not fetch the note");
-        }
-        return false;
-      }
-      // Deleted or detached since the stub was written: same as gone.
-      if (change.kind !== "text") {
-        await store.dropRemote(id);
-        return false;
-      }
-      // A pull can bring the record in while the fetch is in flight, and
-      // then it may be a tab of another window: reopen goes there instead.
-      if (store.get(id)) {
-        await run("buffer.reopen", id);
-        return true;
-      }
-      await store.createFromChange(change, workspaces.id);
-      sidebar?.unhideFor(store.get(id));
-      await run("buffer.activate", id);
-      return true;
-    },
-  });
   register({
     id: "sync.spaceMode",
     title: "Set what this device does with a space",
@@ -2030,17 +1970,14 @@ async function start() {
   });
 
   // On a Space Window's very first boot (`initSpace: true`), claim open tabs
-  // of that space from surviving windows and clear `initSpace` before
-  // `store.start()` picks an active buffer. Remaining server stubs fetch in the
-  // background AFTER `store.start()` so startup never blocks on network calls
-  // and reloads never reopen tabs the user closed (§28).
+  // of that space from surviving windows and closed local copies, then clear
+  // `initSpace` before `store.start()` picks an active buffer. Every note body
+  // is already stored locally, so Space Window creation works fully offline.
   const ownSpace = workspaces.current().space;
-  let initialSpaceBoot = false;
   if (ownSpace && workspaces.current().initSpace) {
     const claimed = await store.claimSpaceTabs(ownSpace);
-    initialSpaceBoot = await workspaces.finishSpaceInit(claimed);
+    await workspaces.finishSpaceInit(claimed);
   }
-  const hadTabsBeforeStart = workspaces.current().tabs.length > 0;
 
   await store.start();
   // The app is up: a note is on screen. This ends the start watch
@@ -2062,20 +1999,6 @@ async function start() {
     if (keyring.isUnlocked) void store.refreshSharedSettings();
   });
 
-  if (ownSpace && initialSpaceBoot && sync.isConfigured) {
-    const initialBlankId = hadTabsBeforeStart ? null : store.activeId;
-    void store
-      .fetchSpaceStubs(ownSpace, (id) => sync.fetchDoc(id), { initialBlankId })
-      .then((fetched) => {
-        if (fetched.failed > 0) {
-          statusbar.notice(
-            fetched.failed === 1
-              ? "offline: 1 note could not be fetched"
-              : "offline: " + fetched.failed + " notes could not be fetched"
-          );
-        }
-      });
-  }
   // When phone mode starts back on the note list, focus the active row the
   // same way the thumb menu's list button does (scrolls it into view and
   // keeps focus off the editor underneath).
@@ -2159,8 +2082,6 @@ async function start() {
     // The store itself, for the space checks (§27): typing, moves, the trash.
     store,
     applyRemote: (change) => store.applyRemote(change),
-    // From server stubs (architecture.md §25).
-    remotes: () => store.remotes(),
     createFromChange: (change, ws) => store.createFromChange(change, ws ?? workspaces.id),
     // Any command by id, for the checks that drive one with no UI yet.
     run,

@@ -16,7 +16,7 @@
 // path, which costs a round trip; pulling first makes most of those
 // disappear before they happen.
 
-import { deleteSetting, getSetting, putSetting } from "../storage/idb.js";
+import { clearRemotes, deleteSetting, getRemotes, getSetting, putSetting } from "../storage/idb.js";
 import { on, post } from "../model/channel.js";
 import { KEYRING_ID, KEYRING_SPACE, SETTINGS_ID } from "../model/docs.js";
 import { isSystemRecord } from "../model/lifecycle.js";
@@ -47,6 +47,9 @@ const CONFIG_KEY = "sync.config";
 // space (§25).
 const SPACES_KEY = "sync.spaces";
 const CURSORS_KEY = "sync.cursors";
+// One-time migration flag: reset cursors for legacy "Titles only" spaces and
+// clear the obsolete `remote` stub store so every space downloads full bodies.
+const FULL_BODIES_KEY = "sync.fullBodies";
 // "New notes" (§27): `{space: string | null}`, null is Local only. An object
 // so a later field (a folder for new notes) can sit next to `space`. Only the
 // user writes it; a join, an adopted space or a new space never do.
@@ -1305,21 +1308,13 @@ export function createSyncClient({ store, keyring }) {
       const url = config?.url ?? "";
       const stale = cursorsUrl !== url;
       const since = stale ? 0 : cursors[space] ?? 0;
-      // Titles-only spaces without an open Space Window ask for `?content=0`
-      // so the server omits encrypted bodies; `applyRemoteBatch` fetches full
-      // docs individually for any stub the user previously opened as a tab (S3).
-      const omitBody =
-        space !== KEYRING_SPACE &&
-        modeOf(space) === "list" &&
-        !(await store.hasLiveSpaceWindow(space));
       const res = await request(
         "/api/changes?since=" +
           since +
           "&limit=" +
           PAGE +
           "&spaces=" +
-          encodeURIComponent(space) +
-          (omitBody ? "&content=0" : "")
+          encodeURIComponent(space)
       );
       // The server refuses the space: this device is out of it.
       if (res.status === 403) return lose(space);
@@ -1333,10 +1328,9 @@ export function createSyncClient({ store, keyring }) {
         await putSetting(CURSORS_URL_KEY, url);
       }
       const body = await res.json();
-      await store.applyRemoteBatch(body.changes ?? [], { fetchDoc });
-      // Compare and set: a reset to 0 while this page was in flight (a space
-      // turned from Titles only to Open as tabs) must win over this page's
-      // `next`, or the listed notes would never arrive as tabs.
+      await store.applyRemoteBatch(body.changes ?? []);
+      // Compare and set: a cursor reset to 0 while this page was in flight
+      // must win over this page's `next`.
       if ((cursors[space] ?? 0) !== since) return;
       if (typeof body.next === "number" && body.next > since) {
         cursors[space] = body.next;
@@ -1348,40 +1342,6 @@ export function createSyncClient({ store, keyring }) {
       }
       if (!body.more) return;
     }
-  }
-
-  /**
-   * Notes this device holds as a title only, encrypted for older members:
-   * fetch, encrypt again, push (§27). A "Titles only" note has no record
-   * here, so the record pass of the store cannot reach it.
-   */
-  async function rewrapStubs() {
-    // Stubs of keyring.rekeyIds that need the old keys no more.
-    /** @type {string[]} */
-    const rekeyed = [];
-    for (const stub of store.remotes()) {
-      if (!stub.enc || !isMine(stub.space)) continue;
-      // After a change of the switch, every stub: in a space with no other
-      // member, nobody else encrypts it for the new keys.
-      const rekey = keyring.needsRekey(stub.id);
-      if (!rekey && (stub.spaceSeq ?? 0) >= logSeq(stub.space)) continue;
-      const res = await request("/api/docs/" + encodeURIComponent(stub.id));
-      if (!res.ok) continue;
-      const change = await res.json();
-      if (change.kind !== "text" || change.space !== stub.space) continue;
-      const body = await store.rewrapChange(change);
-      if (!body) continue;
-      const pushed = await request("/api/docs/" + encodeURIComponent(stub.id) + "/revisions", {
-        method: "POST",
-        body: { baseRev: change.rev, kind: "text", content: body.content, meta: body.meta, clientTime: change.clientTime, space: stub.space },
-      });
-      // 409: another member was faster, and its row arrives with the pull.
-      if (!pushed.ok && pushed.status !== 409) throw httpError(pushed);
-      // Not after a 409: that row may be from before the new device was a
-      // member, and the next round tries again with the old keys still here.
-      if (rekey && pushed.ok) rekeyed.push(stub.id);
-    }
-    await keyring.rekeyDone(rekeyed, store.encryptedIds());
   }
 
   /**
@@ -1591,7 +1551,6 @@ export function createSyncClient({ store, keyring }) {
         // settings are the known devices as of this round.
         await store.refreshSharedSettings();
         await push();
-        await rewrapStubs();
         lastSyncAt = Date.now();
         setStatus({
           state: "idle",
@@ -2107,24 +2066,39 @@ export function createSyncClient({ store, keyring }) {
   }
 
   /**
-   * Re-read the settings after a write here or in another window. The leader
-   * then starts a space again at 0 when it turned from Titles only to Open as
-   * tabs, so its notes arrive whole and as tabs, and drops the stubs.
+   * One-time upgrade from legacy "Titles only" RemoteStubs to full offline
+   * bodies. Runs only in the sync leader right after readCursors() so sibling
+   * windows never race on cursors.
    */
-  async function reloadSettings() {
-    const before = modes;
-    await load();
-    if (!started) return;
+  async function migrateFullBodies() {
+    if (await getSetting(FULL_BODIES_KEY)) return;
+    const legacyRemotes = await getRemotes().catch(() => []);
     let reset = false;
     for (const space of Object.keys(modes)) {
-      const was = Object.hasOwn(before, space) ? before[space] : "tab";
-      if (was === "list" && modes[space] === "tab") {
+      if (modes[space] === "list") {
         cursors[space] = 0;
         reset = true;
-        await store.forgetRemotes(space);
+      }
+    }
+    for (const stub of legacyRemotes) {
+      if (stub?.space) {
+        cursors[stub.space] = 0;
+        reset = true;
       }
     }
     if (reset) await putSetting(CURSORS_KEY, { ...cursors });
+    await clearRemotes();
+    await putSetting(FULL_BODIES_KEY, true);
+  }
+
+  /**
+   * Re-read the settings after a write here or in another window. Closed notes
+   * already hold their full bodies locally in IndexedDB, so switching between
+   * Keep in drawer and Open as tabs never needs a cursor rewind.
+   */
+  async function reloadSettings() {
+    await load();
+    if (!started) return;
     syncNow();
   }
 
@@ -2167,6 +2141,7 @@ export function createSyncClient({ store, keyring }) {
     // A window can wait long for the lock, and the old leader moved the
     // cursors meanwhile: read them fresh, or the first run replays all of it.
     readCursors()
+      .then(() => migrateFullBodies())
       .catch((err) => console.log("[vrtti] sync cursors read failed", err))
       .then(() => syncNow());
   }
