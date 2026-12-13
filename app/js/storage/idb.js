@@ -30,6 +30,11 @@
  * @property {true} [unwritten]  The last file write failed, so the row holds
  *                             `content` next to the file until the next write
  *                             attempt lands and clears it (§23).
+ * @property {true} [spaceManaged]  True when this file is owned by a desktop
+ *                             space folder rather than a user-picked file.
+ * @property {true} [needsFirstLineRename]  True on a newly created space-folder
+ *                             file (`yyyy-MM-dd-HH-mm.md`) until vrtti renames
+ *                             it once with its first line.
  */
 
 /**
@@ -74,6 +79,8 @@
  *                           Restore to space keeps unsent edits (§28).
  * @property {true} [forget]  Remove the record once a pending `detached`
  *                           tombstone lands (Remove from list on a synced file).
+ * @property {number} [spaceSeq]  For plain synced disk files (no `enc`), the
+ *                           space-log position of the last wire revision.
  */
 
 /**
@@ -149,6 +156,15 @@
  * @property {string} [origin]  The device id of the first revision. Travels sealed.
  * @property {string} [sealed]  `meta.sealed` of a pulled revision this device
  *                            could not open yet (locked); unsealed at unlock.
+ * @property {{ place?: 'app' | 'custom-file', form?: 'plain' | 'enc' }} [spaceOverride]
+ *                            Local-only override when a space note deviates
+ *                            from its space's storage place or disk form.
+ * @property {any} [pendingPull]  Pulled wire revision (`age` ciphertext) waiting
+ *                            in IndexedDB while passphrase-locked for a plain
+ *                            synced file or folder-space note. Applied on unlock.
+ * @property {{ kind: 'space' | 'custom', handleId?: string, name: string, path?: string, form?: 'plain' | 'enc' }} [trashedFile]
+ *                            Saved when Move to trash deletes a disk file so
+ *                            Restore can write the file back.
  */
 
 /**
@@ -168,6 +184,8 @@
  *                          structured-cloneable, so IndexedDB keeps it.
  * @property {string} name
  * @property {number} addedAt
+ * @property {string} [space]  Space name when this directory handle backs a
+ *                             desktop space folder (excluded from Open folder).
  */
 
 /**

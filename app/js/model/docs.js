@@ -99,6 +99,9 @@ import { emptySettings, joinCopies, mergeSettings, readSettings } from "./spells
  * @property {() => string[]} knownRecipients  The age recipients of the
  *   known devices (sync/client.js, knownSet): the readers of the shared
  *   settings, which belong to no space.
+ * @property {() => boolean} [isLeader]  Whether this window holds the sync lock.
+ * @property {() => void} [syncNow]  Ask the sync client to run a sync round.
+ * @property {(id: string) => Promise<any>} [fetchDoc]  Fetch latest revision of one doc.
  */
 
 // Fixed id, not a UUID: every device must arrive at the same record so sync
@@ -267,7 +270,10 @@ export function createDocStore({
     defaultSpace: () => null,
     modeOf: () => undefined,
     recipients: () => [],
+    knownRecipients: () => [],
     logSeq: () => 0,
+    isLeader: () => true,
+    syncNow: () => {},
   },
   workspaces,
 }) {
@@ -323,6 +329,57 @@ export function createDocStore({
   function emit(type, detail) {
     events.dispatchEvent(new CustomEvent(type, { detail }));
   }
+
+  /**
+   * Intended disk form follows the `.age` file extension: a `.age` file intends
+   * encrypted ciphertext on disk, and any other extension intends plain UTF-8.
+   * @param {BufferRecord | undefined} record
+   */
+  function wantsEncryptedDisk(record) {
+    return Boolean(record?.file && /\.age$/i.test(record.file.name));
+  }
+
+  /**
+   * A synced file-backed note whose disk storage is plain UTF-8 (not `.age`).
+   * Its wire revisions still travel as `age` ciphertext.
+   * @param {BufferRecord | undefined} record
+   */
+  function isPlainSyncedFile(record) {
+    return Boolean(
+      record && record.kind === "file" && record.file && record.sync && !wantsEncryptedDisk(record)
+    );
+  }
+
+  /**
+   * Space-log position of the last wire revision for a synced note. Encrypted
+   * records track it on `enc.spaceSeq`; plain synced files track it on `sync.spaceSeq`.
+   * @param {BufferRecord} record
+   */
+  function wireSpaceSeq(record) {
+    return record.enc?.spaceSeq ?? record.sync?.spaceSeq ?? 0;
+  }
+
+  /** Whether this window is the sync leader (defaults to true when unbound). */
+  function isSyncLeader() {
+    return spaces.isLeader ? spaces.isLeader() : true;
+  }
+
+  on("file-handle", ({ kind, id }) => {
+    if (!id) return;
+    if (kind === "delete") {
+      handles.delete(id);
+      needsPermission.delete(id);
+      return;
+    }
+    if (kind === "put") {
+      void getHandle(id).then((stored) => {
+        if (stored?.handle) {
+          handles.set(id, stored.handle);
+          needsPermission.delete(id);
+        }
+      });
+    }
+  });
 
   /**
    * Flatten any pending CodeMirror `Text` rope for `id` into `plain` (encrypted)
@@ -535,6 +592,7 @@ export function createDocStore({
     record.trashedAt ??= Date.now();
     delete record.closedAt;
     delete record.sync;
+    delete record.pendingPull;
     liveDocs.delete(record.id);
     liveFirstLines.delete(record);
     plain.delete(record.id);
@@ -1008,6 +1066,20 @@ export function createDocStore({
    */
   async function encodeForRecord(record) {
     materialize(record.id);
+    // If an external tool wrote plain text into a synced `.age` file,
+    // takeDisk() cleared `record.enc`. Re-establish encryption on the next save
+    // once unlocked so the `.age` file returns to ciphertext on disk.
+    if (!record.enc && record.sync && wantsEncryptedDisk(record)) {
+      if (!keyring.isUnlocked) {
+        if (!encodeSkipped.has(record.id)) {
+          encodeSkipped.add(record.id);
+          console.log("[vrtti] save skipped, locked while saving .age file:", record.id);
+        }
+        return false;
+      }
+      plain.set(record.id, record.content ?? "");
+      record.enc = codec.newEncMeta("space");
+    }
     if (record.enc) {
       const text = plain.get(record.id);
       if (text === undefined || !keyring.isUnlocked) {
@@ -1019,6 +1091,8 @@ export function createDocStore({
       }
       record.content = await encodeFor(record, text);
       encodeSkipped.delete(record.id);
+    } else if (record.sync) {
+      record.firstLine = firstLineTitle(record.content ?? "");
     }
     // After the codec, never in updateContent: a push must always read the
     // ciphertext that matches the revision it claims (architecture.md §13.4).
@@ -1300,8 +1374,12 @@ export function createDocStore({
    */
   function takeDisk(record, disk) {
     record.content = disk.content;
-    if (!disk.enc) delete record.enc;
-    else if (!record.enc) record.enc = disk.enc;
+    if (!disk.enc) {
+      delete record.enc;
+      if (record.sync) record.firstLine = firstLineTitle(disk.content);
+    } else if (!record.enc) {
+      record.enc = disk.enc;
+    }
     // The old decoded text belongs to the old ciphertext.
     liveDocs.delete(record.id);
     liveFirstLines.delete(record);
@@ -1685,7 +1763,10 @@ export function createDocStore({
         }
       }
       liveDocs.set(id, content);
-      if (!record.title && record.kind !== "file") {
+      if (record.sync) {
+        record.firstLine = firstLineTitleFromDoc(content);
+      }
+      if (!record.title && (record.kind !== "file" || record.file?.spaceManaged)) {
         liveFirstLines.set(record, firstLineTitleFromDoc(content));
       }
     } else {
@@ -1695,6 +1776,7 @@ export function createDocStore({
       // echo would start a persist and push a revision nobody typed.
       if (record.content === content) return;
       record.content = content;
+      if (record.sync) record.firstLine = firstLineTitle(content);
     }
     record.updatedAt = Date.now();
     if (id === activeId) emit("save", { status: "…" });
@@ -1868,7 +1950,10 @@ export function createDocStore({
     // path and move() just changed it, so the copy in IndexedDB is one rename
     // behind. An FSA handle follows its file by itself and does not care.
     const stored = await getHandle(record.file.handleId);
-    if (stored) await putHandle({ ...stored, handle, name: next });
+    if (stored) {
+      await putHandle({ ...stored, handle, name: next });
+      post("file-handle", { kind: "put", id: record.file.handleId });
+    }
   }
 
   /** @param {{local?: boolean}} [opts] */
@@ -1935,9 +2020,12 @@ export function createDocStore({
     keyringUnlocked = keyring.isUnlocked;
     if (keyringUnlocked) {
       emit("unlock");
-      // A change that arrived while locked could not re-wrap or unseal
-      // anything; now it can.
-      void unsealPending().then(reencryptStale);
+      // A change that arrived while locked could not re-wrap, unseal, or apply
+      // pending plain-file pulls; do so now and trigger a sync round so held
+      // dirty plain-file pushes go out right away.
+      void unsealPending()
+        .then(reencryptStale)
+        .then(() => spaces.syncNow?.());
     } else lockAll();
   });
 
@@ -2010,39 +2098,39 @@ export function createDocStore({
     if (record.enc.preset === "space") {
       const space = record.sync?.space;
       if (!space || !spaces.recipients(space).length) return false;
-      return needsReencrypt(record.enc.spaceSeq, spaces.logSeq(space));
+      return needsReencrypt(wireSpaceSeq(record), spaces.logSeq(space));
     }
     return age.countRecipients(content) < keyring.recipientsFor(record.enc.preset).length;
   }
 
   /**
-   * Every encrypted note, by id: what a change of the passphrase switch
-   * encrypts again for the new keys (architecture.md §27, keyring.rekeyIds),
-   * and what still exists of that list later.
+   * Every encrypted note and synced note, by id: what a change of the
+   * passphrase switch encrypts again for the new keys (architecture.md §27,
+   * keyring.rekeyIds), and what still exists of that list later. Plain synced
+   * files are included because their server revisions are encrypted on the wire.
    * @returns {Set<string>}
    */
   function encryptedIds() {
     const ids = new Set();
-    for (const record of buffers.values()) if (isDocument(record) && record.enc) ids.add(record.id);
+    for (const record of buffers.values()) {
+      if (isDocument(record) && (record.enc || (record.sync && !record.sync.tombstone))) {
+        ids.add(record.id);
+      }
+    }
     return ids;
   }
 
   /**
-   * Re-wrap every readable encrypted document for the keyring as it is now
-   * (architecture.md §20). A document saved before a device joined is a
-   * locked row on that device until a device that can read it saves it
-   * again; this is that save, without waiting for a keystroke. Runs on every
-   * keyring change (a record write or pull, a confirmed device) and after an
-   * unlock. Limited to what this window may
-   * write (its tabs and Recent), and skips a courier document (the decode
-   * throws), a document with a save already pending (that save re-wraps
-   * with the current keyring anyway) and, above all, a document with more
-   * recipients than this window knows.
+   * Re-wrap every readable encrypted document (and mark stale plain synced
+   * files for wire re-encryption) for the keyring as it is now (architecture.md
+   * §20). Each window processes its own open tabs; only the sync leader
+   * processes closed notes.
    */
   async function reencryptStale() {
     if (!keyring.isUnlocked) return;
     const mine = new Set(workspaces.current().tabs);
     const open = workspaces.openSet();
+    const leader = isSyncLeader();
     let changed = false;
     // Notes of keyring.rekeyIds that need the old keys no more.
     /** @type {string[]} */
@@ -2050,13 +2138,36 @@ export function createDocStore({
     for (const record of [...buffers.values()]) {
       const id = record.id;
       const rekey = keyring.needsRekey(id);
+      const plainSynced = isPlainSyncedFile(record);
       // A note in the trash is encrypted again only after a switch change:
       // after that, nothing else opens it. Never re-encrypt a pending tombstone.
-      if (!isDocument(record) || !record.enc || record.sync?.tombstone || (record.trashedAt && !rekey)) continue;
-      // Another window's tab is that window's to write; it runs this pass
-      // too when the keyring changes.
-      if (open.has(id) && !mine.has(id)) continue;
+      if (
+        !isDocument(record) ||
+        (!record.enc && !plainSynced) ||
+        record.sync?.tombstone ||
+        (record.trashedAt && !rekey)
+      ) {
+        continue;
+      }
+      // Each window mutates its own open tabs; only the sync leader handles
+      // closed notes so two windows never race on disk or IndexedDB.
+      if (open.has(id) ? !mine.has(id) : !leader) continue;
       if (saveTimers.has(id)) continue;
+      if (plainSynced) {
+        const space = record.sync?.space;
+        if (!space || !spaces.recipients(space).length) continue;
+        if (!rekey && !needsReencrypt(wireSpaceSeq(record), spaces.logSeq(space))) continue;
+        // Plain synced files stay readable UTF-8 on disk; pushPayload() encrypts
+        // them on the fly for the current members. Wait for afterPush() before
+        // calling keyring.rekeyDone() so old keys stay available if a 409 arrives.
+        if (!record.sync.dirty) {
+          record.sync.rewrap = true;
+          record.sync.dirty = true;
+          await persist({ ...record });
+          changed = true;
+        }
+        continue;
+      }
       // The body, not record.content: a Recent file-backed doc has none in
       // memory (§23), and its file is exactly what a re-wrap rewrites.
       let read;
@@ -2072,7 +2183,7 @@ export function createDocStore({
       }
       readFailed.delete(id);
       if (!needsMoreRecipients(record, read.content)) {
-        if (rekey) rekeyed.push(id);
+        if (rekey && age.isArmored(read.content)) rekeyed.push(id);
         continue;
       }
       let text;
@@ -2348,9 +2459,11 @@ export function createDocStore({
     // Re-targeting a file buffer (Save to disk on an already saved buffer):
     // nothing else owns the old handle, so it goes with the link.
     if (record.file) {
-      handles.delete(record.file.handleId);
-      needsPermission.delete(record.file.handleId);
-      await deleteHandle(record.file.handleId);
+      const oldId = record.file.handleId;
+      handles.delete(oldId);
+      needsPermission.delete(oldId);
+      await deleteHandle(oldId);
+      post("file-handle", { kind: "delete", id: oldId });
     }
     const handleId = crypto.randomUUID();
     await putHandle({
@@ -2361,6 +2474,7 @@ export function createDocStore({
       addedAt: Date.now(),
     });
     handles.set(handleId, handle);
+    post("file-handle", { kind: "put", id: handleId });
     record.kind = "file";
     // No mtime here: it is the stamp of this device's last read or write of
     // the file (§23), and the caller's read or write that follows sets it.
@@ -2581,6 +2695,7 @@ export function createDocStore({
    * @typedef {Object} SealedMeta
    * @property {string} line  The first line of the text, the row's title.
    * @property {string} origin  The device id of the first revision.
+   * @property {number} [createdAt]  Note creation timestamp (epoch ms) for space-folder naming.
    * @property {string} [title]  The user's title.
    * @property {string} [lang]
    * @property {'auto' | 'user'} [langSource]
@@ -2678,6 +2793,10 @@ export function createDocStore({
     meta.kind = isSystemRecord(record) ? /** @type {"keyring" | "shared-settings"} */ (record.kind) : "scratch";
     if (record.enc !== undefined) meta.enc = record.enc;
     let sentMtime = record.file?.mtime;
+    /** @type {number | undefined} */
+    let sentSpaceSeq;
+    /** @type {string | undefined} */
+    let sentFirstLine;
     /** @type {string | null} */
     let content = null;
     /** @type {string | undefined} */
@@ -2700,10 +2819,63 @@ export function createDocStore({
         const wire = JSON.stringify({ ...readSettings(read.content), readers: recipients });
         content = await codec.encode(wire, codec.newEncMeta("space"), keyring, recipients);
       } else if (record.kind !== "keyring") {
+        // Wire encryption checks actual bytes read, not just `record.enc`:
+        // plain synced `.md` files and externally plain-written `.md.age` files
+        // both arrive here as UTF-8 and must be encrypted before upload.
+        if (!age.isArmored(read.content)) {
+          if (!keyring.isUnlocked) {
+            throw new UnavailableError("locked", "keyring locked while encrypting " + record.id);
+          }
+          const space = spaceOf(record);
+          const members = spaces.recipients(space);
+          if (!members.length) {
+            throw new UnavailableError("missing", "space members not known for " + space);
+          }
+          sentSpaceSeq = spaces.logSeq(space);
+          /** @type {import("../storage/idb.js").EncMeta} */
+          const wireEnc = { v: 1, preset: "space", spaceSeq: sentSpaceSeq };
+          content = await codec.encode(read.content, wireEnc, keyring, members);
+          meta.enc = wireEnc;
+          sentFirstLine = firstLineTitle(read.content);
+          // External plain-text write into a `.md.age` file: write the age
+          // ciphertext back to disk and restore `record.enc` so disk stays
+          // encrypted. Closed files (and this window's own tabs) write directly.
+          if (wantsEncryptedDisk(record)) {
+            const owner = workspaces.ownerOf(record.id);
+            const handle = handleFor(record);
+            if (handle && (!owner || owner === workspaces.id)) {
+              const opts = read.mtime !== undefined ? { expectedMtime: read.mtime } : undefined;
+              try {
+                if (await ensurePermission(handle, "readwrite")) {
+                  const written = await writeFile(handle, content, opts);
+                  const newMtime =
+                    typeof written?.mtime === "number" ? written.mtime : await lastModified(handle);
+                  if (record.file) {
+                    record.file.mtime = newMtime;
+                    delete record.file.unwritten;
+                  }
+                  sentMtime = newMtime;
+                  record.enc = wireEnc;
+                  record.firstLine = sentFirstLine;
+                  if (isMyTab(record.id)) {
+                    record.content = content;
+                    plain.set(record.id, read.content);
+                  }
+                  await persist({ ...record });
+                  if (!isMyTab(record.id)) dropBody(record);
+                }
+              } catch (err) {
+                // If the file moved or failed mid-write, still push the valid
+                // ciphertext; the next focus/poll round will reconcile disk.
+                console.log("[vrtti] re-encrypting .age file on push skipped:", record.id, err);
+              }
+            }
+          }
+        }
         // Everything else about a note travels sealed, for the same readers
         // as its text (§27): the server holds no readable title.
         record.origin ??= await deviceId();
-        meta.sealed = await sealMeta(record);
+        meta.sealed = await sealMeta(record, sentFirstLine);
       }
     }
     const payload = {
@@ -2716,18 +2888,21 @@ export function createDocStore({
       clientTime: record.updatedAt,
       space: spaceOf(record),
     };
-    return { payload, sentMtime, readers };
+    return { payload, sentMtime, readers, sentSpaceSeq, sentFirstLine };
   }
 
   /**
    * The fields of a note that must stay secret, as one age blob for the
    * members of its space (architecture.md §27): the user's title, the first
-   * line, the language, the PIN mark and the device that made the note.
-   * @param {BufferRecord} record @returns {Promise<string>}
+   * line, creation time, the language, the PIN mark and the device that made the note.
+   * @param {BufferRecord} record @param {string} [lineOverride] @returns {Promise<string>}
    */
-  async function sealMeta(record) {
+  async function sealMeta(record, lineOverride) {
     /** @type {SealedMeta} */
-    const fields = { line: record.firstLine ?? "", origin: record.origin ?? "" };
+    const fields = { line: lineOverride ?? record.firstLine ?? "", origin: record.origin ?? "" };
+    if (typeof record.createdAt === "number" && Number.isFinite(record.createdAt) && record.createdAt > 0) {
+      fields.createdAt = record.createdAt;
+    }
     if (record.title) fields.title = record.title;
     if (record.lang) fields.lang = record.lang;
     if (record.langSource) fields.langSource = record.langSource;
@@ -2755,18 +2930,44 @@ export function createDocStore({
   }
 
   /**
-   * After an unlock: the sealed meta that arrived while this device was
-   * locked opens now (§27).
+   * After an unlock: open sealed metadata and apply pulled revisions that
+   * waited in IndexedDB while locked (plain synced files and folder-space
+   * notes). Scoped to this window's open tabs plus closed notes in the leader.
    */
   async function unsealPending() {
+    if (!keyring.isUnlocked) return;
+    const mine = new Set(workspaces.current().tabs);
+    const open = workspaces.openSet();
+    const leader = isSyncLeader();
+    let changed = false;
     for (const record of [...buffers.values()]) {
+      if (!keyring.isUnlocked) break;
+      const id = record.id;
+      if (open.has(id) ? !mine.has(id) : !leader) continue;
+      if (record.pendingPull) {
+        const pending = record.pendingPull;
+        if (record.sync && pending.rev <= record.sync.rev) {
+          delete record.pendingPull;
+          await persist({ ...record });
+        } else {
+          await applyRemote(pending, { local: true });
+        }
+        changed = true;
+        continue;
+      }
       if (!record.sealed) continue;
       const fields = await unseal(record.sealed);
       if (!fields) continue;
-      applyMeta(record, { enc: record.enc, sealed: record.sealed }, fields);
+      const metaEnc =
+        record.enc ??
+        (record.sync && typeof record.sync.spaceSeq === "number"
+          ? { v: 1, preset: "space", spaceSeq: record.sync.spaceSeq }
+          : undefined);
+      applyMeta(record, { enc: metaEnc, sealed: record.sealed }, fields);
       await persist({ ...record });
+      changed = true;
     }
-    emit("change");
+    if (changed) emit("change");
   }
 
   /**
@@ -2782,12 +2983,19 @@ export function createDocStore({
   /** Records waiting for a push, keyring first. @returns {BufferRecord[]} */
   function dirtyRecords() {
     return [...buffers.values()]
-      // A synced note in plain text is one from before §27 that waits for
-      // its encryption (sealSynced); the server would refuse it anyway. Its
-      // tombstone may go: a tombstone carries no text.
-      // Do NOT filter out `trashedAt`: a user-trashed note keeps `trashedAt`
-      // while its `deleted` tombstone waits to push (§28).
-      .filter((b) => b.sync?.dirty && (isSystemRecord(b) || b.enc || b.sync.tombstone))
+      .filter((b) => {
+        if (!b.sync?.dirty) return false;
+        // System records and tombstones push regardless of body encryption.
+        // Do NOT filter out `trashedAt`: a user-trashed note keeps `trashedAt`
+        // while its `deleted` tombstone waits to push (§28).
+        if (isSystemRecord(b) || b.sync.tombstone) return true;
+        // Hold back untouched empty new notes until their first edit or title,
+        // so opening "+" and closing never pushes an empty note to the space.
+        if (b.sync.rev === 0 && isEmpty(b)) return false;
+        // Plain synced files encrypt on the fly in pushPayload(). Legacy
+        // pre-§27 plain in-app notes without a file still wait for sealSynced().
+        return Boolean(b.enc || (b.kind === "file" && b.file));
+      })
       // The keyring goes first: a document encrypted to a device the other end
       // has never heard of is unreadable there, and the device list is what
       // teaches it about that device (architecture.md §13.3).
@@ -2806,10 +3014,27 @@ export function createDocStore({
    * @param {string} [sentKind] The `payload.kind` ("text" | "deleted" | "detached")
    *   that this HTTP push actually sent, so a tombstone queued while a text push
    *   was in flight is never settled before its own push lands (§28).
+   * @param {number} [sentSpaceSeq] Wire space-log position encrypted in pushPayload()
+   *   for a plain synced file so `record.sync.spaceSeq` advances accurately.
+   * @param {string} [sentFirstLine] Fresh first line read from disk in pushPayload()
+   *   for a plain synced file.
    */
-  async function afterPush(id, rev, sentUpdatedAt, sentMtime, sentKind = "text") {
+  async function afterPush(
+    id,
+    rev,
+    sentUpdatedAt,
+    sentMtime,
+    sentKind = "text",
+    sentSpaceSeq,
+    sentFirstLine
+  ) {
     const record = buffers.get(id);
     if (!record || !record.sync) return;
+    // For plain synced files, wait until the wire push succeeds before marking
+    // rekey done, so old keys stay available if a 409 arrives first.
+    if (sentKind === "text" && !record.enc && keyring.needsRekey(id)) {
+      await keyring.rekeyDone([id], encryptedIds());
+    }
     // A file never read on this device since the v5 migration has no stamp;
     // the push just read it, and that read is this device's last one. Without
     // this the guard below would keep the record dirty for ever.
@@ -2825,8 +3050,19 @@ export function createDocStore({
       // copy follows in memory only, so the next push loop already sees the
       // rev; the owner's own persist brings the stored record.
       record.sync.rev = rev;
+      if (sentSpaceSeq !== undefined && !record.enc) record.sync.spaceSeq = sentSpaceSeq;
+      if (sentFirstLine !== undefined && !record.enc) record.firstLine = sentFirstLine;
       record.sync.dirty = stillDirty();
-      post("pushed", { ws: owner, id, rev, sentUpdatedAt, sentMtime, sentKind });
+      post("pushed", {
+        ws: owner,
+        id,
+        rev,
+        sentUpdatedAt,
+        sentMtime,
+        sentKind,
+        sentSpaceSeq,
+        sentFirstLine,
+      });
       return;
     }
     if (record.sync.tombstone && sentKind !== record.sync.tombstone) {
@@ -2856,6 +3092,8 @@ export function createDocStore({
       return clearSync(id);
     }
     record.sync.rev = rev;
+    if (sentSpaceSeq !== undefined && !record.enc) record.sync.spaceSeq = sentSpaceSeq;
+    if (sentFirstLine !== undefined && !record.enc) record.firstLine = sentFirstLine;
     record.sync.dirty = stillDirty();
     if (!record.sync.dirty) delete record.sync.rewrap;
     await persist({ ...record });
@@ -2873,19 +3111,36 @@ export function createDocStore({
    * @param {SealedMeta | null} sealed `meta.sealed`, opened.
    */
   function applyMeta(record, meta, sealed) {
-    // A row from before §27 says "all-devices", a preset that counts
-    // recipients and so never asks for a re-encryption here. A synced note
-    // is a space note now; seq 0 is below every log, so the next pass
-    // encrypts it for the members of its space.
-    if (meta.enc?.preset === "all-devices") record.enc = { v: 1, preset: "space", spaceSeq: 0 };
-    else if (meta.enc !== undefined) record.enc = meta.enc;
-    else delete record.enc;
+    const plainDisk = Boolean(record.file && !wantsEncryptedDisk(record));
+    if (plainDisk) {
+      // Plain synced disk file: keep `record.enc` undefined even though wire
+      // revisions always carry `meta.enc`, and track wire `spaceSeq` on `sync`.
+      delete record.enc;
+      if (record.sync && typeof meta.enc?.spaceSeq === "number") {
+        record.sync.spaceSeq = meta.enc.spaceSeq;
+      }
+    } else {
+      // A row from before §27 says "all-devices", a preset that counts
+      // recipients and so never asks for a re-encryption here. A synced note
+      // is a space note now; seq 0 is below every log, so the next pass
+      // encrypts it for the members of its space.
+      if (meta.enc?.preset === "all-devices") record.enc = { v: 1, preset: "space", spaceSeq: 0 };
+      else if (meta.enc !== undefined) record.enc = meta.enc;
+      else delete record.enc;
+    }
     if (meta.sealed && !sealed) {
       record.sealed = meta.sealed;
       return;
     }
     delete record.sealed;
     const fields = sealed ?? {};
+    if (
+      typeof fields.createdAt === "number" &&
+      Number.isFinite(fields.createdAt) &&
+      fields.createdAt > 0
+    ) {
+      record.createdAt = fields.createdAt;
+    }
     if (typeof fields.title === "string" && fields.title) record.title = fields.title;
     else delete record.title;
     if (typeof fields.lang === "string") record.lang = fields.lang;
@@ -2895,8 +3150,12 @@ export function createDocStore({
     if (fields.pin) record.pin = true;
     else delete record.pin;
     if (typeof fields.origin === "string" && fields.origin) record.origin = fields.origin;
-    if (record.enc) record.firstLine = typeof fields.line === "string" ? fields.line : undefined;
-    else delete record.firstLine;
+    if (record.enc || record.sync) {
+      if (typeof fields.line === "string") record.firstLine = fields.line;
+      else if (record.enc) delete record.firstLine;
+    } else {
+      delete record.firstLine;
+    }
     if (record.firstLine === undefined) delete record.firstLine;
     // The one field that is NOT "absent means absent": a missing list keeps
     // this device's own. sealMeta always sends it, so absent only means a
@@ -2919,13 +3178,15 @@ export function createDocStore({
    * @param {BufferRecord} record @param {Change} change
    * @param {string} [forked] The text applyRemote already forked, so the
    *   same text is not forked twice.
+   * @param {string} [incomingContent] Pre-decoded plaintext when adopting into
+   *   a plain synced disk file.
    */
-  async function adoptRemote(record, change, forked) {
+  async function adoptRemote(record, change, forked, incomingContent) {
     const id = record.id;
-    if (change.content === null || change.content === undefined) {
+    const incoming = incomingContent ?? change.content;
+    if (incoming === null || incoming === undefined) {
       throw new Error("sync: missing content for text revision " + id);
     }
-    const incoming = change.content;
     // The pull replaces the text; a pending persist would write the old
     // working copy over it (applyRemote forked that copy already).
     dropTimers(id);
@@ -2942,12 +3203,18 @@ export function createDocStore({
       }
     }
     record.content = incoming;
-    applyMeta(record, change.meta || {}, await unseal(change.meta?.sealed));
+    delete record.pendingPull;
+    // Set `record.sync` BEFORE applyMeta so applyMeta can record wire
+    // `spaceSeq` on `record.sync` for plain synced files without being wiped.
     record.sync = {
       rev: change.rev,
       dirty: false,
       space: change.space ?? record.sync?.space ?? DEFAULT_SPACE,
     };
+    applyMeta(record, change.meta || {}, await unseal(change.meta?.sealed));
+    if (!record.enc && record.sync) {
+      record.firstLine = firstLineTitle(incoming);
+    }
     record.updatedAt = Date.now();
     // The decoded text belongs to the ciphertext this just replaced.
     liveDocs.delete(id);
@@ -3166,8 +3433,10 @@ export function createDocStore({
       .finally(() => post("remote-applied", { docId: change.docId, rev: change.rev }));
   });
 
-  on("pushed", ({ ws, id, rev, sentUpdatedAt, sentMtime, sentKind }) => {
-    if (ws === workspaces.id) void afterPush(id, rev, sentUpdatedAt, sentMtime, sentKind);
+  on("pushed", ({ ws, id, rev, sentUpdatedAt, sentMtime, sentKind, sentSpaceSeq, sentFirstLine }) => {
+    if (ws === workspaces.id) {
+      void afterPush(id, rev, sentUpdatedAt, sentMtime, sentKind, sentSpaceSeq, sentFirstLine);
+    }
   });
 
   // Handshake for a newly booted Space Window claiming open tabs of `space`
@@ -3403,6 +3672,7 @@ export function createDocStore({
       // as a local document. Reset closedAt on closed notes so the 30-day
       // Recent clock starts from detach, not from an old tab close (§28).
       delete record.sync;
+      delete record.pendingPull;
       if (!record.trashedAt && !workspaces.openSet().has(id)) {
         record.closedAt = Date.now();
       }
@@ -3419,6 +3689,43 @@ export function createDocStore({
       const targetWs = spaceWin ?? (mode === "tab" ? MAIN_WORKSPACE : null);
       await createFromChange(change, targetWs);
       return;
+    }
+
+    // Plain synced disk file: wire revisions carry age ciphertext while disk
+    // stays readable UTF-8. While passphrase-locked, stage the revision in
+    // IndexedDB (`pendingPull`) without touching disk; once unlocked, decrypt
+    // to UTF-8 before running conflict comparisons and disk writes.
+    let incomingContent = change.content ?? "";
+    const plainDiskPull = Boolean(
+      record.file && !wantsEncryptedDisk(record) && change.meta?.enc && typeof change.content === "string"
+    );
+    if (plainDiskPull) {
+      if (!keyring.isUnlocked) {
+        if (!record.pendingPull || change.rev > record.pendingPull.rev) {
+          record.pendingPull = change;
+          await persist({ ...record });
+          emit("change");
+        }
+        return;
+      }
+      try {
+        incomingContent = await codec.decode(change.content ?? "", change.meta.enc, keyring);
+      } catch (err) {
+        if (!keyring.isUnlocked) {
+          if (!record.pendingPull || change.rev > record.pendingPull.rev) {
+            record.pendingPull = change;
+            await persist({ ...record });
+            emit("change");
+          }
+          return;
+        }
+        console.log("[vrtti] plain synced pull could not be decrypted:", id, err);
+        if (record.pendingPull) {
+          delete record.pendingPull;
+          await persist({ ...record });
+        }
+        return;
+      }
     }
 
     /** @type {string | undefined} */
@@ -3440,8 +3747,10 @@ export function createDocStore({
           Boolean(record.file?.unwritten);
       if (dirty && !emptyDiscard) materialize(id);
       if (dirty && !emptyDiscard && typeof record.content === "string") {
-        forked = record.content;
-        await forkConflict(record);
+        if (!plainDiskPull || record.content !== incomingContent) {
+          forked = record.content;
+          await forkConflict(record);
+        }
       } else if (dirty && !emptyDiscard && record.file) {
         // A Recent file the leader found changed (stampRecentFiles): the
         // edit is on disk only, and the stamp already moved, so the disk
@@ -3450,7 +3759,7 @@ export function createDocStore({
           if (!(err instanceof UnavailableError)) throw err;
           return undefined;
         });
-        if (local !== undefined && local !== change.content) {
+        if (local !== undefined && local !== incomingContent) {
           forked = local;
           await forkConflict(record, local);
         }
@@ -3468,7 +3777,7 @@ export function createDocStore({
         // the incoming as `unwritten`. Adopt without a fork.
         if (!(err instanceof UnavailableError)) throw err;
       }
-      if (local !== undefined && local !== change.content) {
+      if (local !== undefined && local !== incomingContent) {
         forked = local;
         await forkConflict(record, local);
       }
@@ -3479,7 +3788,7 @@ export function createDocStore({
       delete record.originSpace;
       delete record.closedAt;
     }
-    await adoptRemote(record, change, forked);
+    await adoptRemote(record, change, forked, plainDiskPull ? incomingContent : undefined);
     if (userTrashed) {
       const revivedSpace = spaceOf(record);
       if (spaceWin) {
@@ -3891,44 +4200,44 @@ export function createDocStore({
   }
 
   /**
-   * The upgrade (architecture.md §27): each synced note from before is plain
-   * text on this device and on the server. Once its space has members here,
-   * it is encrypted for them, pushed, and its old revisions purged. A synced
-   * file stops syncing instead: turning it into an `.age` file is the user's
-   * call (§19), from its menu. Each window does its own tabs; the leader also
-   * does Recent.
+   * Re-encrypt legacy pre-§27 plain in-app notes (purging old server plaintext
+   * history) and synced `.age` files whose `record.enc` was cleared by an
+   * external plain write (without purging server history). Plain synced `.md`
+   * files are skipped: they stay plain on disk and encrypt on the fly on push.
+   * Each window does its own tabs; only the sync leader handles closed notes.
    * @param {{mineOnly?: boolean}} [opts]
    */
   async function sealSynced(opts = {}) {
     const mine = new Set(workspaces.current().tabs);
     const open = workspaces.openSet();
+    const leader = !opts.mineOnly && isSyncLeader();
     let changed = false;
     for (const record of [...buffers.values()]) {
       if (!isDocument(record) || !record.sync || record.enc || record.trashedAt || record.sync.tombstone) continue;
+      // Plain synced files stay plain UTF-8 on disk and encrypt on the fly in
+      // pushPayload(); never overwrite them with age ciphertext or detach them.
+      if (record.file && !wantsEncryptedDisk(record)) continue;
       const id = record.id;
-      if (open.has(id) ? !mine.has(id) : opts.mineOnly) continue;
+      if (open.has(id) ? !mine.has(id) : !leader) continue;
       const space = record.sync.space;
       if (!space || !spaces.recipients(space).length) continue;
-      if (record.file) {
-        record.sync.tombstone = "detached";
-        record.sync.dirty = true;
-        record.sync.purge = true;
-      } else {
-        // Every device of the space runs this for its copy of the same old
-        // note. Without unpushed text, the change is the encryption alone,
-        // and the device that loses the race takes the winner's row without
-        // a conflict copy (rewrap, see applyRemote).
-        const wasDirty = record.sync.dirty;
-        try {
-          await sealForSpace(record, space);
-        } catch (err) {
-          console.log("[vrtti] upgrade: note not encrypted yet", id, err);
-          continue;
-        }
+      if (!keyring.isUnlocked) continue;
+      const wasDirty = record.sync.dirty;
+      try {
+        await sealForSpace(record, space);
+      } catch (err) {
+        console.log("[vrtti] upgrade: note not encrypted yet", id, err);
+        continue;
+      }
+      // Only legacy pre-§27 plain in-app notes had plaintext history on the
+      // server to purge. Synced `.age` files overwritten externally already
+      // hold only ciphertext on the server.
+      if (!record.file) {
         record.sync.purge = true;
         if (!wasDirty) record.sync.rewrap = true;
       }
       await persist({ ...record });
+      if (!isMyTab(id)) dropBody(record);
       changed = true;
     }
     if (changed) emit("change");
@@ -4184,6 +4493,7 @@ export function createDocStore({
         name: picked.name,
         addedAt: stored ? stored.addedAt : Date.now(),
       });
+      post("file-handle", { kind: "put", id: handleId });
       record.file.name = picked.name;
       needsPermission.delete(handleId);
       // The old file's stamp says nothing about the picked one.
@@ -4232,6 +4542,7 @@ export function createDocStore({
     handles.delete(handleId);
     needsPermission.delete(handleId);
     await deleteHandle(handleId);
+    post("file-handle", { kind: "delete", id: handleId });
     // The row keeps the file's name as its label; the user can rename it.
     if (!record.title) {
       record.title = decryptedName(name);
@@ -4332,6 +4643,7 @@ export function createDocStore({
       handles.delete(record.file.handleId);
       needsPermission.delete(record.file.handleId);
       await deleteHandle(record.file.handleId);
+      post("file-handle", { kind: "delete", id: record.file.handleId });
     }
     emit("change");
   }
@@ -4494,13 +4806,22 @@ export function createDocStore({
     }
     const mine = isMyTab(id);
     if (mine && saveTimers.has(id)) return;
+    // Lazy-load any file handle created or updated by a sibling window before
+    // this window attempts a disk read or stat.
+    if (record.file?.handleId && !handles.has(record.file.handleId)) {
+      const stored = await getHandle(record.file.handleId).catch(() => undefined);
+      if (stored?.handle) handles.set(stored.id, stored.handle);
+    }
     const previous = buffers.get(id);
-    // A file-backed record travels without its body (§23). This window's
-    // working copy of its own tab stays; an undefined from the message must
-    // not wipe it.
+    // A file-backed record travels without its body (§23). Keep this window's
+    // working copy only when both the file handle and disk encryption form
+    // still match; otherwise a sibling conversion (In the app -> Folder plain
+    // or Encrypt/Decrypt) would keep stale ciphertext in a plain record.
     const loaded =
       mine &&
       Boolean(record.file) &&
+      previous?.file?.handleId === record.file?.handleId &&
+      Boolean(previous?.enc) === Boolean(record.enc) &&
       typeof record.content !== "string" &&
       typeof previous?.content === "string";
     if (loaded) record.content = previous?.content;
@@ -4558,8 +4879,14 @@ export function createDocStore({
       if (previous) liveFirstLines.delete(previous);
       plain.delete(id);
     }
-    if (mine && contentChanged && typeof record.content === "string") {
-      await announceReplace(record);
+    if (mine && contentChanged) {
+      if (typeof record.content === "string") {
+        await announceReplace(record);
+      } else if (record.file) {
+        await replaceFromDisk(id, undefined, { edit: false }).catch((err) =>
+          console.log("[vrtti] re-read after another window's storage change failed", id, err)
+        );
+      }
     }
     emit("change");
   }

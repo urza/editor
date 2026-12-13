@@ -137,6 +137,14 @@ async function start() {
       recipients: (space) => (sync ? sync.recipients(space) : []),
       knownRecipients: () => (sync ? sync.knownRecipients() : []),
       logSeq: (space) => (sync ? sync.logSeq(space) : 0),
+      isLeader: () => Boolean(sync && sync.isRunning),
+      syncNow: () => {
+        if (sync) void sync.syncNow();
+      },
+      fetchDoc: (id) => {
+        if (!sync) return Promise.reject(new Error("sync not ready"));
+        return sync.fetchDoc(id);
+      },
     },
     workspaces,
   });

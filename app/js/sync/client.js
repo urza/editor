@@ -1369,7 +1369,7 @@ export function createSyncClient({ store, keyring }) {
       return;
     }
     unreadable.delete(record.id);
-    const { payload, sentMtime, readers } = prepared;
+    const { payload, sentMtime, readers, sentSpaceSeq, sentFirstLine } = prepared;
     if (attach) payload.baseRev = null;
     // Read before the request: the push clears `purge`, and the user can type
     // while it is in flight, which is what afterPush compares against.
@@ -1408,7 +1408,15 @@ export function createSyncClient({ store, keyring }) {
     if (!res.ok) throw httpError(res);
 
     const body = await res.json();
-    await store.afterPush(record.id, body.rev, sentUpdatedAt, sentMtime, payload.kind);
+    await store.afterPush(
+      record.id,
+      body.rev,
+      sentUpdatedAt,
+      sentMtime,
+      payload.kind,
+      sentSpaceSeq,
+      sentFirstLine
+    );
     if (readers !== undefined) await store.sharedSettingsPushed(readers);
 
     if (purge) {
@@ -1448,9 +1456,20 @@ export function createSyncClient({ store, keyring }) {
    */
   function pushable() {
     const mayOpenLater = !keyring.isUnlocked || joining !== null;
-    return store
-      .dirtyRecords()
-      .filter((record) => !(record.id === SETTINGS_ID && (settingsRefused || (record.unread && mayOpenLater))));
+    return store.dirtyRecords().filter((record) => {
+      if (record.id === SETTINGS_ID && (settingsRefused || (record.unread && mayOpenLater))) {
+        return false;
+      }
+      // Wait until unlock applies the staged remote pull and checks conflicts.
+      if (record.pendingPull) return false;
+      // Tombstones carry no note text and still push while locked.
+      if (record.sync?.tombstone) return true;
+      // Plain synced files (and synced `.age` files whose `enc` was cleared by
+      // an external plain write) must wait for unlock so pushPayload can
+      // encrypt them and conflict checks can decrypt any 409 response.
+      if (!keyring.isUnlocked && !isSystemRecord(record) && !record.enc) return false;
+      return true;
+    });
   }
 
   /**
@@ -2142,6 +2161,7 @@ export function createSyncClient({ store, keyring }) {
     // cursors meanwhile: read them fresh, or the first run replays all of it.
     readCursors()
       .then(() => migrateFullBodies())
+      .then(() => (keyring.isUnlocked ? store.unsealPending() : undefined))
       .catch((err) => console.log("[vrtti] sync cursors read failed", err))
       .then(() => syncNow());
   }

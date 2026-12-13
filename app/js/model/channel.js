@@ -12,6 +12,8 @@
 //   workspace         { record }            a workspace record after a local put
 //   workspace-deleted { id }
 //   handle            { kind: "added", record } | { kind: "removed", id }
+//   file-handle       { kind: "put" | "delete", id }  a buffer's file handle changed
+//   flush-all         { reqId }             flush pending debounced saves across windows
 //   setting           { key }               a settings row changed
 //   focus             { ws }                bring that workspace's window forward
 //   window-closed     { ws }                a browser tab went away (pagehide)
