@@ -84,9 +84,9 @@ Synced notes hide `Encrypt` and `Decrypt`, and `Save to disk…` on a synced not
 By default, every note in a space follows its space's storage place and form. Current row-menu commands create per-note overrides without a new dialog.
 
 - `Encrypt` and `Decrypt` appear on any synced file on disk and override that note's form (`.md.age` versus plain `.md`).
-- `Save to disk…` links a space note to a custom file path outside the space folder. If that note had a file in the space folder, vrtti deletes the old space-folder file.
+- `Save to disk…` links a space note to a custom file path outside the space folder. For an `In the app` or plain-folder space note, `Save to disk…` suggests plain `.md` by default and writes encrypted `.age` when the chosen name ends in `.age` (hinted in the menu item, the save dialog file-type filter, and the status bar). If that note had a file in the space folder, vrtti deletes the old space-folder file.
 - `Unlink file` moves a file-backed space note `In the app` (encrypted in IndexedDB) and leaves the disk file untouched.
-- Whenever a space note overrides its space's place or form, its row menu shows `Follow space`. That action clears the override and moves or converts the note back to the space's current mode.
+- Whenever a space note overrides its space's place or form, its row menu shows `Follow space`. That action clears the override and moves or converts the note back to the space's current mode. When the space uses `In the app`, `Follow space` on a custom file keeps the note in the app, leaves the external file on disk, and reports that in the status bar.
 
 ## 6. Unified `Close` and `Move to trash`
 
