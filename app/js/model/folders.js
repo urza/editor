@@ -333,6 +333,9 @@ export function createFolderStore({ workspaces, openWindow }) {
     if (message.kind === "added") {
       /** @type {FolderRecord} */
       const record = message.record;
+      // Space-folder directory handles live in the same `handles` store so
+      // pruneRoots keeps their Rust roots alive, but never belong in Open folder.
+      if (record.space) return;
       // The clone that crossed the channel is a descriptor again (§17); this
       // is the second revive boundary, next to the one in storage/idb.js.
       record.handle = reviveHandle(record.handle);
@@ -420,7 +423,12 @@ export function createFolderStore({ workspaces, openWindow }) {
   }
 
   async function load() {
-    const dirHandles = (await getAllHandles()).filter((stored) => stored.kind === "directory");
+    // Filter out space-folder directory handles (`stored.space`) so closing an
+    // Open folder tree never touches a space folder, while getAllHandles() in
+    // main.js still keeps space-folder Rust roots alive across pruneRoots.
+    const dirHandles = (await getAllHandles()).filter(
+      (stored) => stored.kind === "directory" && !stored.space
+    );
     for (const stored of dirHandles) folders.set(stored.id, stored);
     // Nothing prompts here: that needs a user gesture. The section renders
     // with a reconnect marker and lists nothing until the click arrives.

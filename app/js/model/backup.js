@@ -12,7 +12,7 @@ import { fileIn, writeFile } from "../storage/fsa.js";
 // backup folder may be on any disk, so the strictest system decides.
 const FORBIDDEN = /[<>:"/\\|?*\u0000-\u001f]/g;
 // Names Windows reserves whatever the extension.
-const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+export const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const MAX_BASE = 80;
 
 /**

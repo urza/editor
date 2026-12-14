@@ -424,21 +424,34 @@ fn resolve(root: &Root, rel: &str, must_exist: bool) -> Result<PathBuf, DiskErro
             }
         }
         RootKind::Directory => {
-            // Canonicalize the target when the entry exists, so a symlink
-            // pointing out of the root is caught here. When it does not exist
-            // (a file disk_write is about to create), canonicalize the parent
-            // instead, which also turns a missing parent into notFound.
-            let anchor = if fs::symlink_metadata(&target).is_ok() {
-                target.clone()
+            if rel_path.as_os_str().is_empty() {
+                // Checking the root directory itself (disk_list or disk_stat on "").
+                // If the folder vanished after startup (for example an unmounted
+                // drive), canonicalize the root directly so we return notFound
+                // instead of falling through to its parent and returning outsideRoot.
+                let canonical =
+                    fs::canonicalize(&target).map_err(|err| DiskError::io(err, &target))?;
+                if canonical != root.canonical {
+                    return Err(DiskError::outside_root(&target));
+                }
             } else {
-                split_parent(&target)
-                    .map_err(|err| DiskError::io(err, &target))?
-                    .0
-                    .to_path_buf()
-            };
-            let canonical = fs::canonicalize(&anchor).map_err(|err| DiskError::io(err, &target))?;
-            if !canonical.starts_with(&root.canonical) {
-                return Err(DiskError::outside_root(&target));
+                // Canonicalize the target when the entry exists, so a symlink
+                // pointing out of the root is caught here. When it does not exist
+                // (a file disk_write is about to create), canonicalize the parent
+                // instead, which also turns a missing parent into notFound.
+                let anchor = if fs::symlink_metadata(&target).is_ok() {
+                    target.clone()
+                } else {
+                    split_parent(&target)
+                        .map_err(|err| DiskError::io(err, &target))?
+                        .0
+                        .to_path_buf()
+                };
+                let canonical =
+                    fs::canonicalize(&anchor).map_err(|err| DiskError::io(err, &target))?;
+                if !canonical.starts_with(&root.canonical) {
+                    return Err(DiskError::outside_root(&target));
+                }
             }
         }
     }
@@ -645,18 +658,19 @@ impl Disk {
 
     fn root(&self, id: &str) -> Result<Root, DiskError> {
         let snapshot = self.lock().get(id)?;
-        if snapshot.verified {
+        if snapshot.verified && !snapshot.stale {
             return Ok(snapshot);
         }
         // Verify outside the mutex if a command arrived before the startup warm-up
-        // reached this root, so a slow network share never blocks other roots.
+        // reached this root, or re-check a stale root so a drive that was unmounted
+        // at startup recovers automatically once mounted later.
         let resolved = canonical_for(snapshot.kind, &snapshot.path);
         let mut guard = self.lock();
         let stored = guard
             .by_id
             .get_mut(id)
             .ok_or_else(|| DiskError::unknown_root(id))?;
-        if !stored.verified {
+        if !stored.verified || stored.stale {
             match resolved {
                 Ok(canonical) => {
                     stored.canonical = canonical;
@@ -743,7 +757,7 @@ fn guard<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), DiskError> {
 enum Picker {
     Folder,
     File,
-    Save(String),
+    Save { name: String, allow_age: bool },
 }
 
 /// Open a native picker and wait for the answer.
@@ -777,9 +791,28 @@ async fn pick<R: Runtime>(
         Picker::File => builder.pick_file(move |picked| {
             let _ = tx.try_send(picked);
         }),
-        Picker::Save(name) => builder.set_file_name(name).save_file(move |picked| {
-            let _ = tx.try_send(picked);
-        }),
+        Picker::Save { name, allow_age } => {
+            let is_age = name.to_ascii_lowercase().ends_with(".age");
+            let mut builder = builder.set_file_name(name);
+            if allow_age {
+                // Put the filter matching the suggested extension first so Windows
+                // does not append the wrong suffix onto the chosen filename.
+                builder = if is_age {
+                    builder
+                        .add_filter("Encrypted age file (.age)", &["age"])
+                        .add_filter("Plain text (.md, .txt)", &["md", "txt"])
+                        .add_filter("All files (*)", &["*"])
+                } else {
+                    builder
+                        .add_filter("Plain text (.md, .txt)", &["md", "txt"])
+                        .add_filter("Encrypted age file (.age)", &["age"])
+                        .add_filter("All files (*)", &["*"])
+                };
+            }
+            builder.save_file(move |picked| {
+                let _ = tx.try_send(picked);
+            });
+        }
     }
     // Outer None: the sender was dropped without an answer. Inner None: the
     // user cancelled. Both are "no pick".
@@ -930,6 +963,7 @@ pub async fn disk_pick_save<R: Runtime>(
     app: AppHandle<R>,
     disk: State<'_, Disk>,
     suggested_name: String,
+    allow_age: Option<bool>,
 ) -> Result<Option<Root>, DiskError> {
     guard(&window)?;
     if let Some(path) = disk.test_pick.clone() {
@@ -945,7 +979,8 @@ pub async fn disk_pick_save<R: Runtime>(
         })
         .await;
     }
-    match pick(&app, &window, Picker::Save(suggested_name)).await {
+    let allow_age = allow_age.unwrap_or(false);
+    match pick(&app, &window, Picker::Save { name: suggested_name, allow_age }).await {
         Some(path) => blocking(move || app.state::<Disk>().register(RootKind::File, path).map(Some)).await,
         None => Ok(None),
     }
@@ -1104,6 +1139,32 @@ pub async fn disk_rename<R: Runtime>(
             path: parts.join("/"),
             name: new_name.clone(),
         })
+    })
+    .await
+}
+
+/// Remove one file or symlink inside its root. Directories are refused so a
+/// buggy caller or root handle can never delete a folder tree.
+#[tauri::command]
+pub async fn disk_remove<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: AppHandle<R>,
+    root: String,
+    path: String,
+) -> Result<(), DiskError> {
+    guard(&window)?;
+    blocking(move || {
+        let root = app.state::<Disk>().root(&root)?;
+        let target = resolve(&root, &path, false)?;
+        let meta = fs::symlink_metadata(&target).map_err(|err| DiskError::io(err, &target))?;
+        if meta.is_dir() {
+            return Err(DiskError::at(
+                "permission",
+                "cannot remove a directory",
+                &target,
+            ));
+        }
+        fs::remove_file(&target).map_err(|err| DiskError::io(err, &target))
     })
     .await
 }

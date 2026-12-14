@@ -110,10 +110,87 @@ export async function listDirectory(dirHandle) {
   return entries;
 }
 
-/** @param {string} suggestedName @returns {Promise<FileHandle>} */
-export async function saveFilePicker(suggestedName) {
-  if (isDesktop) return pickSave(suggestedName);
-  return window.showSaveFilePicker({ suggestedName });
+/**
+ * @param {string} suggestedName
+ * @param {{allowAge?: boolean}} [options]
+ * @returns {Promise<FileHandle>}
+ */
+export async function saveFilePicker(suggestedName, options) {
+  const allowAge = Boolean(options?.allowAge);
+  if (isDesktop) return pickSave(suggestedName, { allowAge });
+  /** @type {any} */
+  const pickerOptions = { suggestedName };
+  if (allowAge) {
+    const plain = {
+      description: "Plain text (.md, .txt)",
+      accept: { "text/plain": [".md", ".txt"] },
+    };
+    const encrypted = {
+      description: "Encrypted age file (.age)",
+      accept: { "application/octet-stream": [".age"] },
+    };
+    // Put the filter matching the suggested suffix first so the browser picker
+    // defaults to it instead of appending the wrong extension.
+    pickerOptions.types = suggestedName.toLowerCase().endsWith(".age")
+      ? [encrypted, plain]
+      : [plain, encrypted];
+  }
+  return window.showSaveFilePicker(pickerOptions);
+}
+
+/**
+ * Can this handle delete its file on disk? Native handles go through Rust's
+ * disk_remove (older shells reject at call time). Browser FSA handles need
+ * the experimental handle.remove() method.
+ * @param {any} handle
+ * @returns {boolean}
+ */
+export function canRemoveFile(handle) {
+  if (!handle || handle.oldBrowser) return false;
+  if (isNativeHandle(handle)) return true;
+  return typeof handle.remove === "function";
+}
+
+/**
+ * Delete a file on disk. Throws NotSupportedError when the handle cannot
+ * delete, NotAllowedError when permission is missing, or NotFoundError when
+ * the file is already gone.
+ * @param {FileHandle} handle
+ */
+export async function removeFile(handle) {
+  if (!canRemoveFile(handle)) {
+    throw new DOMException("this file handle cannot delete files on disk", "NotSupportedError");
+  }
+  if (!isNativeHandle(handle)) {
+    await refuseSilent(handle);
+    if (!(await ensurePermission(handle, "readwrite"))) {
+      throw new DOMException("permission denied to delete " + handle.name, "NotAllowedError");
+    }
+  }
+  await handle.remove();
+}
+
+/**
+ * Test whether a directory itself still exists and is accessible on disk.
+ * Used before external-deletion handling so an unmounted drive never triggers
+ * auto-trash of space-folder notes.
+ * @param {DirHandle} dirHandle
+ * @returns {Promise<boolean>}
+ */
+export async function isDirectoryReachable(dirHandle) {
+  if (!dirHandle || dirHandle.oldBrowser) return false;
+  try {
+    if (isNativeHandle(dirHandle) && typeof dirHandle.stat === "function") {
+      await dirHandle.stat();
+      return true;
+    }
+    await refuseSilent(dirHandle);
+    const iter = dirHandle.values();
+    await iter.next();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

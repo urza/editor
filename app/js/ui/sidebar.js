@@ -21,7 +21,6 @@ import { onPhoneModeChange, phoneListOpen, phoneMode, watchBack } from "./shell.
 
 /** @typedef {import("../storage/idb.js").BufferRecord} BufferRecord */
 /** @typedef {import("../model/folders.js").Entry} Entry */
-/** @typedef {import("../storage/idb.js").RemoteStub} RemoteStub */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -413,8 +412,11 @@ export function mountSidebar(store, folders, sync, workspaces) {
   /** @type {string | null} */
   let renamingId = null;
 
-  /** @param {BufferRecord} record */
-  function startRename(record) {
+  /**
+   * @param {BufferRecord} record
+   * @param {"file" | "title"} [target]
+   */
+  function startRename(record, target = "title") {
     // The row is looked up here, not held from the click: a redraw between
     // opening the menu and picking Rename would leave a detached element, and
     // the input would go into a row nobody can see.
@@ -426,14 +428,27 @@ export function mountSidebar(store, folders, sync, workspaces) {
     const input = document.createElement("input");
     input.className = "buffer-rename";
     input.type = "text";
-    input.value = titleOf(record);
+    input.value = target === "file" && record.file ? record.file.name : titleOf(record);
     input.spellcheck = false;
     titleEl.replaceWith(input);
     input.focus();
-    // Select the name without its extension: a rename almost never means to
-    // change the file type.
-    const dot = input.value.lastIndexOf(".");
-    input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+    if (target === "file") {
+      // Select the stem before `.md.age`, `.age`, or the file extension: a
+      // file rename almost never means to change the file type.
+      let stemEnd = input.value.length;
+      if (/\.md\.age$/i.test(input.value)) stemEnd = input.value.length - 7;
+      else if (/\.age$/i.test(input.value)) {
+        const inner = input.value.slice(0, -4);
+        const dot = inner.lastIndexOf(".");
+        stemEnd = dot > 0 ? dot : inner.length;
+      } else {
+        const dot = input.value.lastIndexOf(".");
+        if (dot > 0) stemEnd = dot;
+      }
+      input.setSelectionRange(0, stemEnd);
+    } else {
+      input.setSelectionRange(0, input.value.length);
+    }
 
     let done = false;
     /** @param {boolean} commit */
@@ -445,7 +460,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
       // Redraw first: the row must come back from the record whatever happens
       // next, including a rename the store refuses.
       render();
-      if (commit) run("buffer.rename", { id: record.id, name });
+      if (commit) run("buffer.rename", { id: record.id, name, target });
     }
 
     input.addEventListener("keydown", (event) => {
@@ -466,10 +481,11 @@ export function mountSidebar(store, folders, sync, workspaces) {
    * Behind the PIN the row says "Locked note" (§27): the rename box would
    * start with that, and a blur would save it as the title. So the PIN first.
    * @param {BufferRecord} record
+   * @param {"file" | "title"} [target]
    */
-  async function renameAfterPin(record) {
+  async function renameAfterPin(record, target = "title") {
     if (store.isPinLocked(record.id) && !(await run("pin.unlock"))) return;
-    startRename(store.get(record.id) ?? record);
+    startRename(store.get(record.id) ?? record, target);
   }
 
   // ---- Menus ---------------------------------------------------------------
@@ -490,10 +506,28 @@ export function mountSidebar(store, folders, sync, workspaces) {
     const items = [];
 
     if (record.kind === "file" && record.file) {
+      if (record.file.spaceManaged) {
+        items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record, "title") });
+        if (record.title) {
+          items.push({
+            label: "Use first line",
+            icon: "firstLine",
+            act: () => run("buffer.rename", { id: record.id, name: "", target: "title" }),
+          });
+        }
+      }
       // No item at all where the browser cannot rename a file in place: an
       // entry that silently does nothing is worse than a missing one.
       if (store.canRenameFile(record)) {
-        items.push({ label: "Rename file…", icon: "rename", act: () => renameAfterPin(record) });
+        items.push({ label: "Rename file…", icon: "rename", act: () => renameAfterPin(record, "file") });
+      }
+      if (hasDisk) {
+        items.push({
+          label: "Save to disk…",
+          icon: "save",
+          hint: "Plain .md, or end in .age to encrypt",
+          act: () => run("file.saveAs", record.id),
+        });
       }
       // The inverse of Save to disk (architecture.md §23), and the way out of
       // a file that is gone for good.
@@ -515,12 +549,20 @@ export function mountSidebar(store, folders, sync, workspaces) {
         }
       }
     } else {
-      items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record) });
+      items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record, "title") });
       if (record.title) {
         items.push({
           label: "Use first line",
           icon: "firstLine",
-          act: () => run("buffer.rename", { id: record.id, name: "" }),
+          act: () => run("buffer.rename", { id: record.id, name: "", target: "title" }),
+        });
+      }
+      if (hasDisk) {
+        items.push({
+          label: "Save to disk…",
+          icon: "save",
+          hint: "Plain .md, or end in .age to encrypt",
+          act: () => run("file.saveAs", record.id),
         });
       }
     }
@@ -559,26 +601,50 @@ export function mountSidebar(store, folders, sync, workspaces) {
     if (record.sync && sync?.isConfigured) {
       items.push({ label: "History…", icon: "history", act: () => run("doc.history", record.id) });
     }
+    if (store.hasSpaceOverride(record) && record.sync?.space) {
+      const storage = sync?.storageOf(record.sync.space);
+      const hint =
+        storage?.mode === "folder-enc"
+          ? "Store encrypted in " + record.sync.space + " folder"
+          : storage?.mode === "folder-plain"
+            ? "Store plain in " + record.sync.space + " folder"
+            : "Keep encrypted in the app";
+      items.push({
+        label: "Follow space",
+        icon: "sync",
+        hint,
+        act: () => run("doc.followSpace", record.id),
+      });
+    }
     // Two labels, not one checked item: "Decrypt" says what the click does,
-    // and a check mark did not. A synced note stays encrypted (§27), so it
-    // gets neither; a local note gets Decrypt only, for an old encrypted one.
-    if (!record.sync) {
-      if (record.kind === "file" && record.file) {
-        items.push(
-          store.canEncryptFile(record)
-            ? record.enc
-              ? { label: "Decrypt", icon: "unlock", hint: "Stores the file readable again", act: () => run("doc.decrypt", record.id) }
-              : { label: "Encrypt", icon: "lock", hint: "For this device and the recovery key", act: () => run("doc.encrypt", record.id) }
-            : {
-                label: record.enc ? "Decrypt" : "Encrypt",
-                icon: record.enc ? "unlock" : "lock",
-                disabled: true,
-                hint: "Needs Chrome, Edge or the desktop app",
+    // and a check mark did not. Both local and synced disk files can toggle
+    // between plain .md and encrypted .age; in-app synced notes always stay
+    // encrypted in IndexedDB.
+    if (record.kind === "file" && record.file) {
+      items.push(
+        store.canEncryptFile(record)
+          ? record.enc
+            ? {
+                label: "Decrypt",
+                icon: "unlock",
+                hint: record.sync ? "Stores this file readable on disk" : "Stores the file readable again",
+                act: () => run("doc.decrypt", record.id),
               }
-        );
-      } else if (record.enc) {
-        items.push({ label: "Decrypt", icon: "unlock", hint: "Stores the text readable again", act: () => run("doc.decrypt", record.id) });
-      }
+            : {
+                label: "Encrypt",
+                icon: "lock",
+                hint: record.sync ? "Stores this file encrypted on disk (.age)" : "For this device and the recovery key",
+                act: () => run("doc.encrypt", record.id),
+              }
+          : {
+              label: record.enc ? "Decrypt" : "Encrypt",
+              icon: record.enc ? "unlock" : "lock",
+              disabled: true,
+              hint: "Needs Chrome, Edge or the desktop app",
+            }
+      );
+    } else if (!record.sync && record.enc) {
+      items.push({ label: "Decrypt", icon: "unlock", hint: "Stores the text readable again", act: () => run("doc.decrypt", record.id) });
     }
     items.push(
       record.pin
@@ -594,60 +660,23 @@ export function mountSidebar(store, folders, sync, workspaces) {
         : { label: "Reopen", icon: "open", act: () => open(() => run("buffer.reopen", record.id)) }
     );
 
-    // Explicit delete / remove action (§28). Files on disk are never deleted;
-    // when `file.unwritten` is true, IndexedDB holds the only copy of unsaved
-    // text, so removal stays disabled until reconnected or unlinked.
-    if (record.kind === "file" && record.file) {
-      items.push(
-        record.file.unwritten
-          ? {
-              label: "Remove from list",
-              icon: "remove",
-              danger: true,
-              disabled: true,
-              // Shorter than the status notice of the same refusal: a menu
-              // hint has one line (.menu-hint in app.css).
-              hint: "Text not on disk. Reconnect or unlink.",
-            }
-          : {
-              label: "Remove from list",
-              icon: "remove",
-              danger: true,
-              hint: "File stays on disk",
-              act: () => run("doc.trash", record.id),
-            }
-      );
-    } else {
-      items.push({
-        label: "Move to trash",
-        icon: "trash",
-        danger: true,
-        // "for everyone", not "on this device": the deleted mark moves the
-        // note to the Trash of every device in the space, and each keeps it
-        // 30 days (§28). The old "Deletes in … on this device" read as if the
-        // other devices lost the note for good.
-        hint: record.sync?.space
-          ? "Trashed for everyone in " + record.sync.space + " · 30 days"
+    // Unified Move to trash across all four note states: local in app, local
+    // file, space in app, and space file.
+    items.push({
+      label: "Move to trash",
+      icon: "trash",
+      danger: true,
+      // "for everyone", not "on this device": the deleted mark moves the
+      // note to the Trash of every device in the space, and each keeps it
+      // 30 days (§28).
+      hint: record.sync?.space
+        ? "Trashed for everyone in " + record.sync.space + " · 30 days"
+        : record.file
+          ? "Deletes file on disk · keeps in Trash 30 days"
           : "Keeps in Trash for 30 days",
-        act: () => run("doc.trash", record.id),
-      });
-    }
+      act: () => run("doc.trash", record.id),
+    });
     return items;
-  }
-
-  /** @param {RemoteStub} stub @returns {import("./menu.js").MenuItem[]} */
-  function stubMenu(stub) {
-    return [
-      { label: "Open", icon: "open", act: () => open(() => run("remote.open", stub.id)) },
-      { separator: true },
-      {
-        label: "Move to trash",
-        icon: "trash",
-        danger: true,
-        hint: "Trashed for everyone in " + stub.space + " · 30 days",
-        act: () => run("remote.trash", stub.id),
-      },
-    ];
   }
 
   /** @param {BufferRecord} record @returns {import("./menu.js").MenuItem[]} */
@@ -961,12 +990,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
         trashBtn.className = "buffer-trash";
         trashBtn.type = "button";
         trashBtn.appendChild(makeTrashIcon());
-        trashBtn.title =
-          record.kind === "file"
-            ? record.file?.unwritten
-              ? "Unsaved text is not on disk; reconnect or Unlink file first"
-              : "Remove from list (file stays on disk)"
-            : "Move to trash (Alt+W)";
+        trashBtn.title = "Move to trash (Alt+W)";
         trashBtn.addEventListener("click", (event) => {
           event.stopPropagation();
           run("doc.trash", record.id);
@@ -977,10 +1001,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
         close.className = "buffer-close";
         close.type = "button";
         close.textContent = "×";
-        close.title =
-          record.kind === "file"
-            ? "Close (Alt+W · Shift+click to remove from list)"
-            : "Close (Alt+W · Shift+click to move to trash)";
+        close.title = "Close (Alt+W · Shift+click to move to trash)";
         close.addEventListener("click", (event) => {
           event.stopPropagation();
           run(event.shiftKey ? "doc.trash" : "buffer.close", record.id);
@@ -994,12 +1015,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
       trashBtn.className = "buffer-trash";
       trashBtn.type = "button";
       trashBtn.appendChild(makeTrashIcon());
-      trashBtn.title =
-        record.kind === "file"
-          ? record.file?.unwritten
-            ? "Unsaved text is not on disk; reconnect or Unlink file first"
-            : "Remove from list (file stays on disk)"
-          : "Move to trash";
+      trashBtn.title = "Move to trash";
       trashBtn.addEventListener("click", (event) => {
         event.stopPropagation();
         run("doc.trash", record.id);
@@ -1017,69 +1033,6 @@ export function mountSidebar(store, folders, sync, workspaces) {
       if (dropped) return;
       open(() => run(closable ? "buffer.activate" : "buffer.reopen", record.id));
     });
-    return li;
-  }
-
-  /**
-   * Unopened Titles-only stub row (§25, §28). Its own builder, not a mode of
-   * makeRow: a stub has no BufferRecord in IndexedDB. PIN-locked stubs without
-   * an explicit user title show 🔒 and "Locked note" (never a first line).
-   * @param {RemoteStub} stub
-   */
-  function makeStubRow(stub) {
-    const li = document.createElement("li");
-    li.className = "buffer-row stub-row";
-    keyboardRow(li);
-    li.dataset.id = stub.id;
-    li.title = stub.space + " · on the server. Click to open it here.";
-    spaceBar(li, stub.space);
-
-    if (stub.pin) {
-      const mark = document.createElement("span");
-      mark.className = "buffer-mark";
-      mark.textContent = "🔒";
-      mark.title = "Locked with the PIN";
-      li.appendChild(mark);
-    }
-
-    const title = document.createElement("span");
-    title.className = "buffer-title";
-    // A title this device could not open yet (locked) or a PIN-locked stub
-    // without an explicit user title never shows a first line (§27, §28).
-    title.textContent = stub.title || (stub.pin ? "Locked note" : stub.enc ? "encrypted" : "untitled");
-    li.appendChild(title);
-
-    // Phone Mode B marks unopened server stubs with a quiet "server" tag;
-    // app.css hides `.buffer-tag` outside `html.phone`.
-    const tag = document.createElement("span");
-    tag.className = "buffer-tag";
-    tag.textContent = "server";
-    li.appendChild(tag);
-
-    const more = document.createElement("button");
-    more.className = "buffer-more";
-    more.type = "button";
-    more.textContent = "⋯";
-    more.title = "More";
-    more.setAttribute("aria-haspopup", "menu");
-    more.addEventListener("click", (event) => {
-      event.stopPropagation();
-      openMenu(more, stubMenu(stub));
-    });
-    li.appendChild(more);
-
-    const trashBtn = document.createElement("button");
-    trashBtn.className = "buffer-trash";
-    trashBtn.type = "button";
-    trashBtn.appendChild(makeTrashIcon());
-    trashBtn.title = "Move to trash";
-    trashBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      run("remote.trash", stub.id);
-    });
-    li.appendChild(trashBtn);
-
-    li.addEventListener("click", () => open(() => run("remote.open", stub.id)));
     return li;
   }
 
@@ -1649,44 +1602,35 @@ export function mountSidebar(store, folders, sync, workspaces) {
   }
 
   /**
-   * Collect all non-empty space sections (closed local copies + server stubs).
+   * Collect all non-empty space sections from closed space buffers.
    * Empty spaces hide from the bottom bar (§28).
    */
   function collectSpaceSections() {
-    const allStubs = store.remotes();
     /** @type {string[]} */
     const names = [];
     for (const s of sync?.mySpaces() ?? []) if (!names.includes(s)) names.push(s);
-    for (const stub of allStubs) if (!names.includes(stub.space)) names.push(stub.space);
     for (const b of store.closedBuffers()) {
       const s = b.sync?.space;
       if (s && !names.includes(s)) names.push(s);
     }
 
-    /** @type {{ space: string, closed: BufferRecord[], stubs: RemoteStub[], count: number }[]} */
+    /** @type {{ space: string, closed: BufferRecord[], count: number }[]} */
     const sections = [];
     for (const space of names) {
       const closed = store.closedSpaceBuffers(space);
-      const stubs = allStubs.filter((s) => s.space === space);
-      const count = closed.length + stubs.length;
-      if (count > 0) sections.push({ space, closed, stubs, count });
+      if (closed.length > 0) sections.push({ space, closed, count: closed.length });
     }
     return sections;
   }
 
   /**
-   * Build combined rows for one space drawer or phone space view, newest first.
-   * @param {{ closed: BufferRecord[], stubs: RemoteStub[] }} sec
+   * Build rows for one space drawer or phone space view, newest first.
+   * @param {{ closed: BufferRecord[] }} sec
    */
   function spaceSectionRows(sec) {
-    /** @type {({ kind: "buf", updatedAt: number, record: BufferRecord } | { kind: "stub", updatedAt: number, stub: RemoteStub })[]} */
-    const entries = [
-      ...sec.closed.map((record) => ({ kind: /** @type {"buf"} */ ("buf"), updatedAt: record.updatedAt || 0, record })),
-      ...sec.stubs.map((stub) => ({ kind: /** @type {"stub"} */ ("stub"), updatedAt: stub.updatedAt || 0, stub })),
-    ].sort((a, b) => b.updatedAt - a.updatedAt);
-    return entries.map((e) =>
-      e.kind === "buf" ? makeRow(e.record, { closable: false }) : makeStubRow(e.stub)
-    );
+    return [...sec.closed]
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .map((record) => makeRow(record, { closable: false }));
   }
 
   /**

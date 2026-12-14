@@ -4179,3 +4179,110 @@ neither of their handlers. Every put had the line already.
 - **The window lock.** A window takes `ws:<id>` late in the start (§14.2). A
   start slower than the 5 s grace may lose its workspace record. No test
   shows that yet.
+
+## 31. Desktop space folders, Keep in drawer, and unified Trash (2026-12-14)
+
+Spaces gained per-device desktop folder storage, `Titles only` became full-body
+`Keep in drawer`, and `Move to trash` unified file and in-app deletion across
+all four note states (local in app, local file, space in app, and space file).
+The sync server, SQLite tables, HTTP endpoints, and wire format stay unchanged.
+
+### Keep in drawer (`model/docs.js`, `sync/client.js`, `ui/sidebar.js`, `ui/settings.js`)
+
+- `Titles only` (`mode = "list"`) is renamed to **Keep in drawer**. New notes
+  in a `list` space no longer fetch `&content=0` metadata stubs: every device
+  pulls and stores the full encrypted body in IndexedDB (`buffers` store) so
+  every note in the drawer opens offline and closes without losing its local
+  copy.
+- `RemoteStub` storage and all stub helpers (`remotes`, `putStub`, `dropRemote`,
+  `forgetRemotes`, `demoteToStub`, `trashRemoteStub`, `fetchSpaceStubs`,
+  `rewrapStubs`) are removed. `DB_VERSION` stays at 8 and the legacy `remote`
+  object store is cleared by a one-time leader migration (`sync.fullBodies`) in
+  `sync.start()` that resets cursors for `list` spaces so existing devices
+  backfill full bodies once.
+
+### Desktop space storage and file naming (`model/spacefiles.js`, `model/docs.js`, `sync/client.js`, `ui/settings.js`)
+
+- On desktop (`isDesktop`), each space in Settings › Spaces has two selects:
+  **On this device** (`Open as tabs` or `Keep in drawer`) and **Storage**
+  (`In the app`, `Folder, plain files`, or `Folder, encrypted files`), stored
+  locally in `settings` under `sync.spaceStorage`. Space folder directory
+  handles are stored in `handles` with `space: <name>` so `pruneRoots()` keeps
+  their Rust roots alive while `model/folders.js` excludes them from `Open
+  folder`.
+- Switching storage mode flushes sibling windows (`"flush-all"` / `"flushed-all"`
+  on `BroadcastChannel`) and converts every non-overridden note in the space
+  through `placeInSpace()`, prompting for keyring unlock (and PIN unlock when
+  moving PIN-locked notes to plain files). **Change folder** picks a new folder
+  and asks whether to move notes or leave old copies behind; foreign files in
+  the folder are never imported, renamed, or deleted.
+- New notes in a folder-backed space stay in memory with no disk file until the
+  first edit; closing before any edit discards them with zero disk writes. On
+  the first edit's `writeStage()`, vrtti creates `yyyy-MM-dd-HH-mm.md` (or
+  `.md.age`) using `record.createdAt` in local time (`model/spacefiles.js`),
+  then renames it once in place to `yyyy-MM-dd-HH-mm-<slug>.md` when the cursor
+  first leaves line 1 (`editor.js`) or when the tab closes, serialized per
+  buffer via `runFileOp()`. Slugs strip leading `#`, preserve Unicode letters
+  and diacritics, cut at 60 characters on a word boundary, guard Windows
+  reserved names, and append `-2`, `-3`, ... on case-insensitive collisions.
+  Pulled remote notes carry `createdAt` in `meta.sealed` and write their full
+  file name immediately.
+- Space-managed files (`file.spaceManaged: true`) show their custom title or
+  first line in the sidebar instead of the timestamped file name. Row menus
+  offer `Rename…` (note title, `target: "title"`) and `Rename file…` (disk file
+  name, `target: "file"`).
+
+### Plain synced files, wire encryption, and per-note overrides (`model/docs.js`, `sync/client.js`, `ui/sidebar.js`)
+
+- Plain synced disk files keep `record.enc` undefined, store readable UTF-8 on
+  disk, track wire space-log position on `record.sync.spaceSeq`, and keep
+  `record.firstLine` updated. `pushPayload()` checks `age.isArmored()` on the
+  actual bytes read: plain UTF-8 encrypts on the fly for `spaces.recipients`
+  before upload, and an externally plain-written `.md.age` file re-encrypts
+  back to disk without detaching the note or purging server history.
+- While passphrase-locked (`!keyring.isUnlocked`), `pushable()` pauses
+  non-tombstone plain-file pushes (tombstones still push) and `applyRemote()`
+  stages pulled updates for plain synced files in `record.pendingPull` without
+  touching disk. On unlock, `unsealPending()` (scoped to this window's open
+  tabs plus closed notes in the leader) applies `pendingPull`, materializes
+  deferred folder-space notes, and triggers sync.
+- Per-note overrides (`record.spaceOverride`) work through existing row-menu
+  actions: `Encrypt` / `Decrypt` on synced disk files toggle `.md` vs `.md.age`
+  locally using the `"space"` preset; `Save to disk…` links a space note to a
+  custom path (suggesting `.md` for `In the app` and plain-folder spaces,
+  `.md.age` for encrypted-folder spaces) and deletes any old `spaceManaged`
+  file; `Unlink file` moves the note encrypted into IndexedDB and leaves disk
+  untouched; `Follow space` appears whenever a note overrides its space and
+  resets it back to the space's storage mode.
+
+### Unified Trash, external deletion, and folder-tree dedupe (`src-tauri/src/disk.rs`, `storage/native.js`, `storage/fsa.js`, `model/docs.js`, `ui/sidebar.js`)
+
+- `Remove from list` and detach-on-trash are removed. Across all four note
+  states, `Close` moves tabs to `Recent` or the space drawer without touching
+  disk, while `Move to trash` reads the body, seals space notes for 30-day
+  Trash, deletes the linked disk file (via Tauri `disk_remove` or browser
+  `FileSystemFileHandle.remove()`) before mutating the record, saves
+  `record.trashedFile`, and queues `tombstone: "deleted"` for synced notes.
+  When a browser or older shell cannot delete the file on disk, `Move to trash`
+  refuses without mutating the note and suggests reconnect or `Unlink file`.
+- Background `trashNote()` (remote `deleted` tombstone or `loseSpace()`) reads
+  and removes disk files inside `try/catch` so an unmounted drive never stalls
+  sync, encrypting plain space text with `"space"` or falling back to
+  `"this-device"` when space recipients are empty.
+- `restoreDiskPlacement()` is shared by offline in-place `Restore to <space>`,
+  post-push `Restore` / `Restore to <space>`, local custom-file `Restore`, and
+  remote edit revival in `applyRemote()`. `Restore as local` on a trashed space
+  note creates an in-app copy in `Recent` with no disk file. `forget()`,
+  `hidePendingDelete()`, and `emptyOldTrash()` clean up `trashedFile.handleId`.
+- External deletion of an open or closed `spaceManaged` file inside a reachable
+  space folder (checked via `isDirectoryReachable()` once per space and verified
+  by re-reading IndexedDB + re-statting to rule out cross-window renames) moves
+  the note to 30-day Trash across the space (fetching closed bodies with
+  `fetchDoc()` while keeping `record.sync.rev` unchanged so unseen remote edits
+  409-revive). When the space folder itself is unreachable (unmounted drive),
+  vrtti never auto-trashes notes and recovers automatically once the folder
+  returns (`Disk::root` clears `stale` on re-verification).
+- `NativeHandle.isSameEntry()` compares normalized `fullPath` across distinct
+  Rust roots so clicking a space-folder file inside a sidebar `Open folder`
+  tree focuses or reopens the existing space note instead of opening a second
+  local tab.

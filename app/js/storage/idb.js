@@ -30,6 +30,11 @@
  * @property {true} [unwritten]  The last file write failed, so the row holds
  *                             `content` next to the file until the next write
  *                             attempt lands and clears it (§23).
+ * @property {true} [spaceManaged]  True when this file is owned by a desktop
+ *                             space folder rather than a user-picked file.
+ * @property {true} [needsFirstLineRename]  True on a newly created space-folder
+ *                             file (`yyyy-MM-dd-HH-mm.md`) until vrtti renames
+ *                             it once with its first line.
  */
 
 /**
@@ -73,7 +78,9 @@
  *                           trash set `tombstone = "deleted"`, so an offline
  *                           Restore to space keeps unsent edits (§28).
  * @property {true} [forget]  Remove the record once a pending `detached`
- *                           tombstone lands (Remove from list on a synced file).
+ *                           tombstone lands (legacy pending detach).
+ * @property {number} [spaceSeq]  For plain synced disk files (no `enc`), the
+ *                           space-log position of the last wire revision.
  */
 
 /**
@@ -149,6 +156,15 @@
  * @property {string} [origin]  The device id of the first revision. Travels sealed.
  * @property {string} [sealed]  `meta.sealed` of a pulled revision this device
  *                            could not open yet (locked); unsealed at unlock.
+ * @property {{ place?: 'app' | 'custom-file', form?: 'plain' | 'enc' }} [spaceOverride]
+ *                            Local-only override when a space note deviates
+ *                            from its space's storage place or disk form.
+ * @property {any} [pendingPull]  Pulled wire revision (`age` ciphertext) waiting
+ *                            in IndexedDB while passphrase-locked for a plain
+ *                            synced file or folder-space note. Applied on unlock.
+ * @property {{ kind: 'space' | 'custom', handleId?: string, name: string, path?: string, form?: 'plain' | 'enc' }} [trashedFile]
+ *                            Saved when Move to trash deletes a disk file so
+ *                            Restore can write the file back.
  */
 
 /**
@@ -168,6 +184,8 @@
  *                          structured-cloneable, so IndexedDB keeps it.
  * @property {string} name
  * @property {number} addedAt
+ * @property {string} [space]  Space name when this directory handle backs a
+ *                             desktop space folder (excluded from Open folder).
  */
 
 /**
@@ -476,27 +494,22 @@ export async function putBuffersBatch({ puts = [], deletes = [] }) {
 }
 
 /**
- * Commit an entire sync pull page's buffer, stub, and workspace mutations in
- * one atomic readwrite transaction instead of 200-400 separate transactions (H4).
+ * Commit an entire sync pull page's buffer and workspace mutations in one
+ * atomic readwrite transaction instead of 200-400 separate transactions (H4).
  * @param {{
  *   putBuffers?: BufferRecord[],
  *   deleteBuffers?: string[],
- *   putRemotes?: RemoteStub[],
- *   deleteRemotes?: string[],
  *   putWorkspaces?: WorkspaceRecord[]
  * }} ops
  */
 export async function applySyncBatch({
   putBuffers = [],
   deleteBuffers = [],
-  putRemotes = [],
-  deleteRemotes = [],
   putWorkspaces = [],
 }) {
   /** @type {string[]} */
   const stores = [];
   if (putBuffers.length > 0 || deleteBuffers.length > 0) stores.push(STORE);
-  if (putRemotes.length > 0 || deleteRemotes.length > 0) stores.push(REMOTE);
   if (putWorkspaces.length > 0) stores.push(WORKSPACES);
   if (stores.length === 0) return;
 
@@ -506,11 +519,6 @@ export async function applySyncBatch({
     const bufStore = tx.objectStore(STORE);
     for (const r of putBuffers) bufStore.put(r);
     for (const id of deleteBuffers) bufStore.delete(id);
-  }
-  if (putRemotes.length > 0 || deleteRemotes.length > 0) {
-    const remStore = tx.objectStore(REMOTE);
-    for (const s of putRemotes) remStore.put(s);
-    for (const id of deleteRemotes) remStore.delete(id);
   }
   if (putWorkspaces.length > 0) {
     const wsStore = tx.objectStore(WORKSPACES);
@@ -523,8 +531,8 @@ export async function applySyncBatch({
   });
 }
 
-// Remote store (architecture.md §25): the From server stubs. model/docs.js
-// owns them; the sync leader writes them, every window reads them at start.
+// Legacy remote store (architecture.md §25, §28): read and cleared once during
+// the `sync.fullBodies` migration in sync/client.js.
 
 /** @returns {Promise<RemoteStub[]>} */
 export async function getRemotes() {
@@ -532,23 +540,11 @@ export async function getRemotes() {
   return request(db.transaction(REMOTE, "readonly").objectStore(REMOTE).getAll());
 }
 
-/** @param {RemoteStub} stub */
-export async function putRemote(stub) {
+/** Clear legacy RemoteStub rows during the one-time sync.fullBodies migration. */
+export async function clearRemotes() {
   const db = await openDb();
   const tx = db.transaction(REMOTE, "readwrite");
-  tx.objectStore(REMOTE).put(stub);
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve(stub);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
-  });
-}
-
-/** @param {string} id */
-export async function deleteRemote(id) {
-  const db = await openDb();
-  const tx = db.transaction(REMOTE, "readwrite");
-  tx.objectStore(REMOTE).delete(id);
+  tx.objectStore(REMOTE).clear();
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve(undefined);
     tx.onerror = () => reject(tx.error);

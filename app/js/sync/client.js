@@ -16,11 +16,11 @@
 // path, which costs a round trip; pulling first makes most of those
 // disappear before they happen.
 
-import { deleteSetting, getSetting, putSetting } from "../storage/idb.js";
+import { clearRemotes, deleteSetting, getRemotes, getSetting, putSetting } from "../storage/idb.js";
 import { on, post } from "../model/channel.js";
 import { KEYRING_ID, KEYRING_SPACE, SETTINGS_ID } from "../model/docs.js";
 import { isSystemRecord } from "../model/lifecycle.js";
-import { hasDisk } from "../model/capabilities.js";
+import { hasDisk, isDesktop } from "../model/capabilities.js";
 import { LIMITS, isNoAnswer, limitSignal } from "../model/timelimit.js";
 import { entryKey } from "../crypto/keyring.js";
 import { sha256Hex } from "../crypto/sign.js";
@@ -46,7 +46,13 @@ const CONFIG_KEY = "sync.config";
 // The device's mode per space ('tab' or 'list') and one pull cursor per
 // space (§25).
 const SPACES_KEY = "sync.spaces";
+// Per-device desktop storage mode per space ('app', 'folder-plain', 'folder-enc').
+// Never synced; phones and browsers always use 'app'.
+const SPACE_STORAGE_KEY = "sync.spaceStorage";
 const CURSORS_KEY = "sync.cursors";
+// One-time migration flag: reset cursors for legacy "Titles only" spaces and
+// clear the obsolete `remote` stub store so every space downloads full bodies.
+const FULL_BODIES_KEY = "sync.fullBodies";
 // "New notes" (§27): `{space: string | null}`, null is Local only. An object
 // so a later field (a folder for new notes) can sit next to `space`. Only the
 // user writes it; a join, an adopted space or a new space never do.
@@ -202,6 +208,11 @@ export function createSyncClient({ store, keyring }) {
   let cursorsUrl = "";
   /** @type {Record<string, StoredMode>} */
   let modes = dict();
+  /**
+   * @typedef {{ mode: "app" | "folder-plain" | "folder-enc", handleId?: string, path?: string }} SpaceStorage
+   * @type {Record<string, SpaceStorage>}
+   */
+  let spaceStorage = dict();
   /** The "New notes" space as stored; null is Local only. @type {string | null} */
   let newNotes = null;
   /** @type {Record<string, SpaceLog>} */
@@ -241,6 +252,8 @@ export function createSyncClient({ store, keyring }) {
   let status = { state: "off" };
   let lastSyncAt = /** @type {number | undefined} */ (undefined);
   let running = false;
+  /** @type {Promise<void> | null} */
+  let activeRun = null;
   let queued = false;
   let started = false;
   /** @type {number | undefined} */
@@ -1226,6 +1239,10 @@ export function createSyncClient({ store, keyring }) {
     // Awaited, so the caller's busy dialog stays until the notes are pushed.
     // Nothing is lost if the app closes earlier: the next round goes on.
     await syncNow();
+    // If a 409 during push() adopted a peer's earlier-spaceSeq rewrap right
+    // after finishSuccessor() removed oldKey, push the final spaceSeq too.
+    await store.reencryptStale();
+    if (pushable().length > 0) await syncNow();
   }
 
   /**
@@ -1305,21 +1322,13 @@ export function createSyncClient({ store, keyring }) {
       const url = config?.url ?? "";
       const stale = cursorsUrl !== url;
       const since = stale ? 0 : cursors[space] ?? 0;
-      // Titles-only spaces without an open Space Window ask for `?content=0`
-      // so the server omits encrypted bodies; `applyRemoteBatch` fetches full
-      // docs individually for any stub the user previously opened as a tab (S3).
-      const omitBody =
-        space !== KEYRING_SPACE &&
-        modeOf(space) === "list" &&
-        !(await store.hasLiveSpaceWindow(space));
       const res = await request(
         "/api/changes?since=" +
           since +
           "&limit=" +
           PAGE +
           "&spaces=" +
-          encodeURIComponent(space) +
-          (omitBody ? "&content=0" : "")
+          encodeURIComponent(space)
       );
       // The server refuses the space: this device is out of it.
       if (res.status === 403) return lose(space);
@@ -1333,10 +1342,9 @@ export function createSyncClient({ store, keyring }) {
         await putSetting(CURSORS_URL_KEY, url);
       }
       const body = await res.json();
-      await store.applyRemoteBatch(body.changes ?? [], { fetchDoc });
-      // Compare and set: a reset to 0 while this page was in flight (a space
-      // turned from Titles only to Open as tabs) must win over this page's
-      // `next`, or the listed notes would never arrive as tabs.
+      await store.applyRemoteBatch(body.changes ?? []);
+      // Compare and set: a cursor reset to 0 while this page was in flight
+      // must win over this page's `next`.
       if ((cursors[space] ?? 0) !== since) return;
       if (typeof body.next === "number" && body.next > since) {
         cursors[space] = body.next;
@@ -1348,40 +1356,6 @@ export function createSyncClient({ store, keyring }) {
       }
       if (!body.more) return;
     }
-  }
-
-  /**
-   * Notes this device holds as a title only, encrypted for older members:
-   * fetch, encrypt again, push (§27). A "Titles only" note has no record
-   * here, so the record pass of the store cannot reach it.
-   */
-  async function rewrapStubs() {
-    // Stubs of keyring.rekeyIds that need the old keys no more.
-    /** @type {string[]} */
-    const rekeyed = [];
-    for (const stub of store.remotes()) {
-      if (!stub.enc || !isMine(stub.space)) continue;
-      // After a change of the switch, every stub: in a space with no other
-      // member, nobody else encrypts it for the new keys.
-      const rekey = keyring.needsRekey(stub.id);
-      if (!rekey && (stub.spaceSeq ?? 0) >= logSeq(stub.space)) continue;
-      const res = await request("/api/docs/" + encodeURIComponent(stub.id));
-      if (!res.ok) continue;
-      const change = await res.json();
-      if (change.kind !== "text" || change.space !== stub.space) continue;
-      const body = await store.rewrapChange(change);
-      if (!body) continue;
-      const pushed = await request("/api/docs/" + encodeURIComponent(stub.id) + "/revisions", {
-        method: "POST",
-        body: { baseRev: change.rev, kind: "text", content: body.content, meta: body.meta, clientTime: change.clientTime, space: stub.space },
-      });
-      // 409: another member was faster, and its row arrives with the pull.
-      if (!pushed.ok && pushed.status !== 409) throw httpError(pushed);
-      // Not after a 409: that row may be from before the new device was a
-      // member, and the next round tries again with the old keys still here.
-      if (rekey && pushed.ok) rekeyed.push(stub.id);
-    }
-    await keyring.rekeyDone(rekeyed, store.encryptedIds());
   }
 
   /**
@@ -1409,7 +1383,7 @@ export function createSyncClient({ store, keyring }) {
       return;
     }
     unreadable.delete(record.id);
-    const { payload, sentMtime, readers } = prepared;
+    const { payload, sentMtime, readers, sentSpaceSeq, sentFirstLine } = prepared;
     if (attach) payload.baseRev = null;
     // Read before the request: the push clears `purge`, and the user can type
     // while it is in flight, which is what afterPush compares against.
@@ -1448,7 +1422,15 @@ export function createSyncClient({ store, keyring }) {
     if (!res.ok) throw httpError(res);
 
     const body = await res.json();
-    await store.afterPush(record.id, body.rev, sentUpdatedAt, sentMtime, payload.kind);
+    await store.afterPush(
+      record.id,
+      body.rev,
+      sentUpdatedAt,
+      sentMtime,
+      payload.kind,
+      sentSpaceSeq,
+      sentFirstLine
+    );
     if (readers !== undefined) await store.sharedSettingsPushed(readers);
 
     if (purge) {
@@ -1488,9 +1470,20 @@ export function createSyncClient({ store, keyring }) {
    */
   function pushable() {
     const mayOpenLater = !keyring.isUnlocked || joining !== null;
-    return store
-      .dirtyRecords()
-      .filter((record) => !(record.id === SETTINGS_ID && (settingsRefused || (record.unread && mayOpenLater))));
+    return store.dirtyRecords().filter((record) => {
+      if (record.id === SETTINGS_ID && (settingsRefused || (record.unread && mayOpenLater))) {
+        return false;
+      }
+      // Wait until unlock applies the staged remote pull and checks conflicts.
+      if (record.pendingPull) return false;
+      // Tombstones carry no note text and still push while locked.
+      if (record.sync?.tombstone) return true;
+      // Plain synced files (and synced `.age` files whose `enc` was cleared by
+      // an external plain write) must wait for unlock so pushPayload can
+      // encrypt them and conflict checks can decrypt any 409 response.
+      if (!keyring.isUnlocked && !isSystemRecord(record) && !record.enc) return false;
+      return true;
+    });
   }
 
   /**
@@ -1556,89 +1549,94 @@ export function createSyncClient({ store, keyring }) {
       setStatus({ state: "off" });
       return;
     }
-    if (running) {
+    if (activeRun) {
+      // Return the in-flight promise so callers that await syncNow() (such as
+      // changePassphraseSwitch) wait until the queued round finishes pushing.
       queued = true;
-      return;
+      return activeRun;
     }
     running = true;
     probeAt = 0;
-    try {
-      do {
+    activeRun = (async () => {
+      try {
+        do {
+          queued = false;
+          setStatus({ state: "syncing", lastSyncAt });
+          const joined = await checkJoinReply();
+          await ensureKeyringSynced();
+          // The directory before the logs: adopt() trusts the known devices,
+          // and a log pulled first would skip a space for one round.
+          await pullIntroductions();
+          await pullLogs();
+          await completeJoins();
+          await finishSuccessor();
+          // This device vouches for the members of its space logs. It also
+          // moves an install from before the directory onto it.
+          await introduce(mySpaces().flatMap((space) => states[space].members));
+          // Last: the joins and the switch above write introductions too.
+          await sendIntroductions();
+          for (const space of receivedSpaces()) await pullSpace(space);
+          // Recent file notes changed on disk become dirty here, so this
+          // round's push carries them (§23). After the pull: a pull writes
+          // files itself and moves their stamps first.
+          await store.stampRecentFiles();
+          // The upgrade and the re-encryption run once the members are known.
+          await store.sealSynced();
+          await store.reencryptStale();
+          // After the directory and the logs above: the readers of the shared
+          // settings are the known devices as of this round.
+          await store.refreshSharedSettings();
+          await push();
+          lastSyncAt = Date.now();
+          setStatus({
+            state: "idle",
+            lastSyncAt,
+            directoryMissing,
+            settingsRefused,
+            message: joined
+              ? invites.some((i) => i.used && !i.joined)
+                ? "a new device waits: unlock this device to let it in"
+                : undefined
+              : keyring.signer
+                ? "waiting for " + (joining?.from || "the device that showed the code")
+                : "unlock this device to end the join",
+          });
+        } while (queued);
+      } catch (err) {
         queued = false;
-        setStatus({ state: "syncing", lastSyncAt });
-        const joined = await checkJoinReply();
-        await ensureKeyringSynced();
-        // The directory before the logs: adopt() trusts the known devices,
-        // and a log pulled first would skip a space for one round.
-        await pullIntroductions();
-        await pullLogs();
-        await completeJoins();
-        await finishSuccessor();
-        // This device vouches for the members of its space logs. It also
-        // moves an install from before the directory onto it.
-        await introduce(mySpaces().flatMap((space) => states[space].members));
-        // Last: the joins and the switch above write introductions too.
-        await sendIntroductions();
-        for (const space of receivedSpaces()) await pullSpace(space);
-        // Recent file notes changed on disk become dirty here, so this
-        // round's push carries them (§23). After the pull: a pull writes
-        // files itself and moves their stamps first.
-        await store.stampRecentFiles();
-        // The upgrade and the re-encryption run once the members are known.
-        await store.sealSynced();
-        await store.reencryptStale();
-        // After the directory and the logs above: the readers of the shared
-        // settings are the known devices as of this round.
-        await store.refreshSharedSettings();
-        await push();
-        await rewrapStubs();
-        lastSyncAt = Date.now();
-        setStatus({
-          state: "idle",
-          lastSyncAt,
-          directoryMissing,
-          settingsRefused,
-          message: joined
-            ? invites.some((i) => i.used && !i.joined)
-              ? "a new device waits: unlock this device to let it in"
-              : undefined
-            : keyring.signer
-              ? "waiting for " + (joining?.from || "the device that showed the code")
-              : "unlock this device to end the join",
-        });
-      } while (queued);
-    } catch (err) {
-      queued = false;
-      // Never throws out of here: a sync runs from a timer and from an event
-      // listener, and an unhandled rejection there is a console error the user
-      // can do nothing about. The status element is the report.
-      const code = err && /** @type {any} */ (err).status;
-      if (code === 401) {
-        setStatus({ state: "error", message: "this device is not registered", lastSyncAt });
-      } else if (!navigator.onLine) {
-        // Nothing is lost: every dirty record stays dirty and the next online
-        // event runs this again.
-        setStatus({ state: "offline", lastSyncAt });
-      } else {
-        // fetch reports a server it could not reach as a TypeError, with a
-        // text that differs per browser; one sentence of ours says it better.
-        // A request that ran into its time limit (request()) is the same
-        // thing for the user.
-        const message =
-          err instanceof TypeError || isNoAnswer(err)
-            ? "no answer from the server"
-            : err instanceof Error
-              ? err.message
-              : String(err);
-        setStatus({ state: "error", message, lastSyncAt });
+        // Never throws out of here: a sync runs from a timer and from an event
+        // listener, and an unhandled rejection there is a console error the user
+        // can do nothing about. The status element is the report.
+        const code = err && /** @type {any} */ (err).status;
+        if (code === 401) {
+          setStatus({ state: "error", message: "this device is not registered", lastSyncAt });
+        } else if (!navigator.onLine) {
+          // Nothing is lost: every dirty record stays dirty and the next online
+          // event runs this again.
+          setStatus({ state: "offline", lastSyncAt });
+        } else {
+          // fetch reports a server it could not reach as a TypeError, with a
+          // text that differs per browser; one sentence of ours says it better.
+          // A request that ran into its time limit (request()) is the same
+          // thing for the user.
+          const message =
+            err instanceof TypeError || isNoAnswer(err)
+              ? "no answer from the server"
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          setStatus({ state: "error", message, lastSyncAt });
+        }
+        console.log("[vrtti] sync failed", err);
+      } finally {
+        running = false;
+        activeRun = null;
+        // A join that waits for its member asks again soon (JOIN_POLL).
+        clearTimeout(joinTimer);
+        if (joining && Date.now() - (joining.at ?? 0) < JOIN_POLL_FOR) joinTimer = setTimeout(() => syncNow(), JOIN_POLL);
       }
-      console.log("[vrtti] sync failed", err);
-    } finally {
-      running = false;
-      // A join that waits for its member asks again soon (JOIN_POLL).
-      clearTimeout(joinTimer);
-      if (joining && Date.now() - (joining.at ?? 0) < JOIN_POLL_FOR) joinTimer = setTimeout(() => syncNow(), JOIN_POLL);
-    }
+    })();
+    return activeRun;
   }
 
   /** @param {Config | null} next */
@@ -1790,9 +1788,73 @@ export function createSyncClient({ store, keyring }) {
   }
 
   /**
-   * Open as tabs or Titles only (§25). Any window can call this. It only
-   * writes the setting; the leader's reload resets the cursor of a space
-   * that turned to tabs, because it owns the cursors.
+   * Local storage mode of a space on this device. Phones and browsers always
+   * store spaces in the app.
+   * @param {string} space
+   * @returns {SpaceStorage}
+   */
+  function storageOf(space) {
+    if (!isDesktop || !space || !Object.hasOwn(spaceStorage, space)) {
+      return { mode: "app" };
+    }
+    const entry = spaceStorage[space];
+    if (
+      (entry.mode === "folder-plain" || entry.mode === "folder-enc") &&
+      typeof entry.handleId === "string" &&
+      entry.handleId
+    ) {
+      return { ...entry };
+    }
+    return { mode: "app" };
+  }
+
+  /**
+   * Store the per-device desktop storage mode for `space` and broadcast the
+   * setting change to sibling windows. Never synced to other devices.
+   * @param {string} space
+   * @param {SpaceStorage} entry
+   */
+  async function setSpaceStorage(space, entry) {
+    if (!isDesktop || !isValidSpace(space)) return false;
+    const next = dict(spaceStorage);
+    if (entry.mode === "app") {
+      delete next[space];
+    } else if (
+      (entry.mode === "folder-plain" || entry.mode === "folder-enc") &&
+      typeof entry.handleId === "string" &&
+      entry.handleId
+    ) {
+      next[space] = {
+        mode: entry.mode,
+        handleId: entry.handleId,
+        ...(entry.path ? { path: entry.path } : {}),
+      };
+    } else {
+      return false;
+    }
+    spaceStorage = next;
+    await putSetting(SPACE_STORAGE_KEY, { ...next });
+    post("setting", { key: SPACE_STORAGE_KEY });
+    events.dispatchEvent(new CustomEvent("spaces"));
+    return true;
+  }
+
+  /**
+   * Clear any stored folder entry for `space` (for example after loseSpace).
+   * @param {string} space
+   */
+  async function clearSpaceStorage(space) {
+    if (!Object.hasOwn(spaceStorage, space)) return;
+    const next = dict(spaceStorage);
+    delete next[space];
+    spaceStorage = next;
+    await putSetting(SPACE_STORAGE_KEY, { ...next });
+    post("setting", { key: SPACE_STORAGE_KEY });
+    events.dispatchEvent(new CustomEvent("spaces"));
+  }
+
+  /**
+   * Open as tabs or Keep in drawer (§25). Any window can call this.
    * @param {string} space @param {StoredMode} mode
    * @returns {Promise<boolean>} false for a refused change
    */
@@ -1867,6 +1929,24 @@ export function createSyncClient({ store, keyring }) {
     modes = dict();
     for (const [name, mode] of Object.entries((await getSetting(SPACES_KEY)) ?? {})) {
       if (isValidSpace(name) && (mode === "tab" || mode === "list")) modes[name] = mode;
+    }
+    spaceStorage = dict();
+    if (isDesktop) {
+      for (const [name, entry] of Object.entries((await getSetting(SPACE_STORAGE_KEY)) ?? {})) {
+        if (
+          isValidSpace(name) &&
+          entry &&
+          (entry.mode === "folder-plain" || entry.mode === "folder-enc") &&
+          typeof entry.handleId === "string" &&
+          entry.handleId
+        ) {
+          spaceStorage[name] = {
+            mode: entry.mode,
+            handleId: entry.handleId,
+            ...(typeof entry.path === "string" && entry.path ? { path: entry.path } : {}),
+          };
+        }
+      }
     }
     logs = dict();
     for (const [name, entry] of Object.entries((await getSetting(LOGS_KEY)) ?? {})) {
@@ -2107,24 +2187,39 @@ export function createSyncClient({ store, keyring }) {
   }
 
   /**
-   * Re-read the settings after a write here or in another window. The leader
-   * then starts a space again at 0 when it turned from Titles only to Open as
-   * tabs, so its notes arrive whole and as tabs, and drops the stubs.
+   * One-time upgrade from legacy "Titles only" RemoteStubs to full offline
+   * bodies. Runs only in the sync leader right after readCursors() so sibling
+   * windows never race on cursors.
    */
-  async function reloadSettings() {
-    const before = modes;
-    await load();
-    if (!started) return;
+  async function migrateFullBodies() {
+    if (await getSetting(FULL_BODIES_KEY)) return;
+    const legacyRemotes = await getRemotes().catch(() => []);
     let reset = false;
     for (const space of Object.keys(modes)) {
-      const was = Object.hasOwn(before, space) ? before[space] : "tab";
-      if (was === "list" && modes[space] === "tab") {
+      if (modes[space] === "list") {
         cursors[space] = 0;
         reset = true;
-        await store.forgetRemotes(space);
+      }
+    }
+    for (const stub of legacyRemotes) {
+      if (stub?.space) {
+        cursors[stub.space] = 0;
+        reset = true;
       }
     }
     if (reset) await putSetting(CURSORS_KEY, { ...cursors });
+    await clearRemotes();
+    await putSetting(FULL_BODIES_KEY, true);
+  }
+
+  /**
+   * Re-read the settings after a write here or in another window. Closed notes
+   * already hold their full bodies locally in IndexedDB, so switching between
+   * Keep in drawer and Open as tabs never needs a cursor rewind.
+   */
+  async function reloadSettings() {
+    await load();
+    if (!started) return;
     syncNow();
   }
 
@@ -2132,7 +2227,20 @@ export function createSyncClient({ store, keyring }) {
   // picks up a new server, default, mode or log without a reload, and a window
   // that does not run the schedule still answers modeOf() and defaultSpace().
   on("setting", ({ key }) => {
-    if (![CONFIG_KEY, SPACES_KEY, NEW_NOTES_KEY, LOGS_KEY, INVITES_KEY, INTRODUCTIONS_KEY, JOINING_KEY].includes(key)) return;
+    if (
+      ![
+        CONFIG_KEY,
+        SPACES_KEY,
+        SPACE_STORAGE_KEY,
+        NEW_NOTES_KEY,
+        LOGS_KEY,
+        INVITES_KEY,
+        INTRODUCTIONS_KEY,
+        JOINING_KEY,
+      ].includes(key)
+    ) {
+      return;
+    }
     reloadSettings().catch((err) => console.log("[vrtti] sync settings reload failed", err));
   });
 
@@ -2167,6 +2275,8 @@ export function createSyncClient({ store, keyring }) {
     // A window can wait long for the lock, and the old leader moved the
     // cursors meanwhile: read them fresh, or the first run replays all of it.
     readCursors()
+      .then(() => migrateFullBodies())
+      .then(() => (keyring.isUnlocked ? store.unsealPending() : undefined))
       .catch((err) => console.log("[vrtti] sync cursors read failed", err))
       .then(() => syncNow());
   }
@@ -2183,6 +2293,9 @@ export function createSyncClient({ store, keyring }) {
     // Spaces (architecture.md §25, §27).
     isMine,
     modeOf,
+    storageOf,
+    setSpaceStorage,
+    clearSpaceStorage,
     defaultSpace,
     recipients,
     knownRecipients,

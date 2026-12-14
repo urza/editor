@@ -12,7 +12,7 @@ import { run } from "../commands/registry.js";
 import { events as spellEvents, isEnabled, isPlainOn, setPlainOn } from "../editor/spellcheck.js";
 import { activeLangs } from "../editor/mixed.js";
 import { modelFixesCzechParagraphs, setModelFixesCzechParagraphs } from "../editor/adddiacritics.js";
-import { hasDisk, isPersisted, storageEstimate } from "../model/capabilities.js";
+import { hasDisk, isDesktop, isPersisted, storageEstimate } from "../model/capabilities.js";
 import { BUILD } from "../version.js";
 import { EDITOR, editorFontSize, UI, uiScale } from "./textsize.js";
 import { sidebarNewButtonShown } from "./newbutton.js";
@@ -140,13 +140,17 @@ function spellSummary() {
 
 /**
  * One row of a `list` item: a label with a value line under it, an optional
- * clickable color swatch, and an optional select and/or button. Read fresh on
+ * clickable color swatch, and optional selects and buttons. Read fresh on
  * every paint, so a list follows its source.
+ * @typedef {{ value: string, ariaLabel?: string, options: { value: string, label: string }[],
+ *             set: (value: string) => Promise<unknown> | unknown }} ListSelect
+ * @typedef {{ button: string, buttonTitle?: string, act: () => any }} ListButton
  * @typedef {{ key: string, label: string, value: string, hint?: string, color?: string,
  *            swatchTitle?: string, swatchAct?: () => any,
  *            button?: string, buttonTitle?: string, act?: () => any,
- *            select?: { value: string, options: { value: string, label: string }[],
- *                       set: (value: string) => Promise<unknown> | unknown } }} ListRow
+ *            buttons?: ListButton[],
+ *            select?: ListSelect,
+ *            selects?: ListSelect[] }} ListRow
  */
 
 /**
@@ -225,43 +229,79 @@ function syncStatusText() {
   return text;
 }
 
-/** The two modes of a space (§25, §27), in the order the select offers them. */
+/** The two UI placement modes of a space (§25, §27), in the order the select offers them. */
 const SPACE_MODES = [
-  { value: "list", label: "Titles only" },
+  { value: "list", label: "Keep in drawer" },
   { value: "tab", label: "Open as tabs" },
+];
+
+/** Desktop-only per-device storage choices for a space. */
+const SPACE_STORAGE_MODES = [
+  { value: "app", label: "In the app" },
+  { value: "folder-plain", label: "Folder, plain files" },
+  { value: "folder-enc", label: "Folder, encrypted files" },
 ];
 
 /**
  * The unified Spaces list: each space appears once with its clickable color
- * swatch, note count, open mode on this device, and (where disk access exists)
- * its folder backup button. Removing this device from a space stays in
- * Settings › Devices, beside all other membership ticks.
+ * swatch, note count (and folder path when folder-backed on desktop), UI mode,
+ * desktop storage choice, and folder/backup buttons. Removing this device from
+ * a space stays in Settings › Devices, beside all other membership ticks.
  * @returns {ListRow[]}
  */
 function spaceRows() {
   if (!sync) return [];
   const client = sync;
-  return client.listSpaces().map(({ space, count }) => ({
-    key: "space-" + space,
-    label: space,
-    color: client.colorOf(space),
-    swatchTitle: "Change the color of " + space,
-    swatchAct: () => run("space.color", space),
-    value: count === 1 ? "1 note" : count + " notes",
-    select: {
-      value: client.modeOf(space) ?? "tab",
-      options: SPACE_MODES,
-      set: (value) => run("sync.spaceMode", { space, mode: value }),
-    },
-    ...(hasDisk
-      ? {
-          button: "back up",
-          buttonTitle:
-            "Writes each note of this space into a folder you pick, as plain text or as .age files.",
-          act: () => run("space.backup", space),
-        }
-      : {}),
-  }));
+  return client.listSpaces().map(({ space, count }) => {
+    const storage = isDesktop ? client.storageOf(space) : { mode: "app" };
+    const isFolder = isDesktop && (storage.mode === "folder-plain" || storage.mode === "folder-enc");
+    const countText = count === 1 ? "1 note" : count + " notes";
+    const value = isFolder && storage.path ? countText + " · " + storage.path : countText;
+    /** @type {ListSelect[]} */
+    const selects = [
+      {
+        ariaLabel: space + " placement",
+        value: client.modeOf(space) ?? "tab",
+        options: SPACE_MODES,
+        set: (val) => run("sync.spaceMode", { space, mode: val }),
+      },
+    ];
+    if (isDesktop) {
+      selects.push({
+        ariaLabel: space + " storage",
+        value: storage.mode,
+        options: SPACE_STORAGE_MODES,
+        set: (val) => run("space.storage", { space, mode: val }),
+      });
+    }
+    /** @type {ListButton[]} */
+    const buttons = [];
+    if (isFolder) {
+      buttons.push({
+        button: "change folder",
+        buttonTitle: "Pick a different folder on disk for " + space + ".",
+        act: () => run("space.changeFolder", space),
+      });
+    }
+    if (hasDisk) {
+      buttons.push({
+        button: "back up",
+        buttonTitle:
+          "Writes each note of this space into a folder you pick, as plain text or as .age files.",
+        act: () => run("space.backup", space),
+      });
+    }
+    return {
+      key: "space-" + space,
+      label: space,
+      color: client.colorOf(space),
+      swatchTitle: "Change the color of " + space,
+      swatchAct: () => run("space.color", space),
+      value,
+      selects,
+      buttons,
+    };
+  });
 }
 
 // The texts of the "New notes" guidance (§27), in Settings › Spaces and in the
@@ -607,9 +647,11 @@ const SECTIONS = [
         key: "sync-spaces",
         label: "Your spaces",
         hint: hasDisk ? "Click a color square to change it." : "Tap a color square to change it.",
-        more: hasDisk
-          ? "Choose whether each space opens notes as tabs or lists titles only. Back up writes every note of a space into a folder as plain text or .age files."
-          : "Choose whether each space opens notes as tabs or lists titles only. To leave a space, untick this device in Settings › Devices.",
+        more: isDesktop
+          ? "Choose whether each space opens notes as tabs or keeps them in its drawer, and whether notes stay encrypted in the app or live in a local folder as .md or .md.age files."
+          : hasDisk
+            ? "Choose whether each space opens notes as tabs or keeps them in its drawer. Back up writes every note of a space into a folder as plain text or .age files."
+            : "Choose whether each space opens notes as tabs or keeps them in its drawer. To leave a space, untick this device in Settings › Devices.",
         headerAction: {
           key: "space-create",
           button: "+ new space",
@@ -1284,15 +1326,17 @@ function makeRow(item, refresh) {
           }
           line.appendChild(text);
 
-          const hasControls = Boolean(entry.select || (entry.button && entry.act));
+          const selects = entry.selects ?? (entry.select ? [entry.select] : []);
+          const buttons =
+            entry.buttons ?? (entry.button && entry.act ? [{ button: entry.button, buttonTitle: entry.buttonTitle, act: entry.act }] : []);
+          const hasControls = selects.length > 0 || buttons.length > 0;
           if (hasControls) {
             const controls = document.createElement("div");
             controls.className = "settings-actions";
-            const choice = entry.select;
-            if (choice) {
+            for (const choice of selects) {
               const select = document.createElement("select");
               select.className = "settings-select";
-              select.setAttribute("aria-label", entry.label);
+              select.setAttribute("aria-label", choice.ariaLabel ?? entry.label);
               for (const option of choice.options) {
                 const el = document.createElement("option");
                 el.value = option.value;
@@ -1314,16 +1358,16 @@ function makeRow(item, refresh) {
               });
               controls.appendChild(select);
             }
-            if (entry.button && entry.act) {
+            for (const spec of buttons) {
               const button = document.createElement("button");
               button.type = "button";
               button.className = "settings-button";
-              button.textContent = entry.button;
-              if (entry.buttonTitle) button.title = entry.buttonTitle;
+              button.textContent = spec.button;
+              if (spec.buttonTitle) button.title = spec.buttonTitle;
               button.addEventListener("click", async () => {
                 button.disabled = true;
                 try {
-                  await entry.act?.();
+                  await spec.act?.();
                 } finally {
                   button.disabled = false;
                   // The answer changed what the whole panel reports.
