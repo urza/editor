@@ -248,8 +248,9 @@ function isBlankDoc(doc) {
  * @param {(doc: import("@codemirror/state").Text) => void} [onDominantPaste] Called after a paste
  *   large enough to redefine what the buffer is. See pasteDominates.
  * @param {() => readonly string[] | undefined} [spellOff] See createEditorState.
+ * @param {() => void} [onLeaveLine1] Fires when the main cursor leaves line 1.
  */
-function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff) {
+function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1) {
   return [
     // The spellcheck languages of this note (spellcheck.js). Absent for a
     // state that belongs to no note: both languages are then on.
@@ -350,6 +351,11 @@ function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff) {
       }
       if (update.docChanged || update.selectionSet) {
         editorEvents.dispatchEvent(new CustomEvent("update", { detail: { docChanged: update.docChanged } }));
+        if (onLeaveLine1 && !update.transactions.some((tr) => tr.annotation(replaceAnnotation))) {
+          const prevLine = update.startState.doc.lineAt(update.startState.selection.main.head).number;
+          const headLine = update.state.doc.lineAt(update.state.selection.main.head).number;
+          if (prevLine === 1 && headLine > 1) onLeaveLine1();
+        }
       }
     }),
     // Language re-detection after a paste, and only after a paste: sniffing on
@@ -385,11 +391,12 @@ function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff) {
  * @param {(content: string) => void} [onDominantPaste]
  * @param {() => readonly string[] | undefined} [spellOff] Reads the note's
  *   switched-off spellcheck languages when a pass runs.
+ * @param {() => void} [onLeaveLine1]
  */
-export function createEditorState(content, lang, onDocChanged, onDominantPaste, spellOff) {
+export function createEditorState(content, lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1) {
   return EditorState.create({
     doc: content || "",
-    extensions: baseExtensions(lang, onDocChanged, onDominantPaste, spellOff),
+    extensions: baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1),
   });
 }
 
@@ -617,7 +624,8 @@ export function mountEditor(host, store) {
       (content) => store.updateContent(id, content),
       (doc) => detectAfterPaste(id, doc),
       // Read by id, as detectAfterPaste does, never through store.activeId.
-      () => store.get(id)?.spellOff
+      () => store.get(id)?.spellOff,
+      () => store.notifyLine1Exit?.(id)
     );
   }
 

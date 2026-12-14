@@ -13,13 +13,16 @@ import { BUILD } from "./version.js";
 
 import {
   deleteBuffer,
+  deleteHandle,
   getAllHandles,
+  getHandle,
   getSetting,
   MAIN_WORKSPACE,
   openDb,
+  putHandle,
   putSetting,
 } from "./storage/idb.js";
-import { openFilePicker } from "./storage/fsa.js";
+import { isDirectoryReachable, openDirectoryPicker, openFilePicker, sameEntry } from "./storage/fsa.js";
 import { handleFromRoot, isNativeHandle, pruneRoots } from "./storage/native.js";
 import {
   checkForUpdate,
@@ -82,7 +85,6 @@ import { showHistory } from "./ui/history.js";
 import { showModelPrompt } from "./ui/modelprompt.js";
 import { mountPin } from "./ui/pin.js";
 import { fileNames, writeFiles } from "./model/backup.js";
-import { openDirectoryPicker } from "./storage/fsa.js";
 
 /** Wrong passphrases the unlock prompt tolerates before it gives up. */
 const UNLOCK_ATTEMPTS = 3;
@@ -145,6 +147,8 @@ async function start() {
         if (!sync) return Promise.reject(new Error("sync not ready"));
         return sync.fetchDoc(id);
       },
+      storageOf: (space) => (sync ? sync.storageOf(space) : { mode: "app" }),
+      clearSpaceStorage: (space) => (sync ? sync.clearSpaceStorage(space) : Promise.resolve()),
     },
     workspaces,
   });
@@ -312,7 +316,12 @@ async function start() {
       const target = id ?? store.activeId;
       if (!target) return;
       const record = store.get(target);
-      if (record?.kind === "file" || !hasDisk) return store.saveNow(target);
+      const followsSpaceFolder = Boolean(
+        record?.sync &&
+          !record.spaceOverride &&
+          sync.storageOf(record.sync.space ?? "").mode !== "app"
+      );
+      if (record?.kind === "file" || followsSpaceFolder || !hasDisk) return store.saveNow(target);
       return run("file.saveAs", target);
     },
   });
@@ -396,15 +405,16 @@ async function start() {
   register({
     id: "buffer.rename",
     title: "Rename buffer",
-    // Two renames behind one id: a scratch buffer gets a stored label, a
-    // file-backed one gets a new name on disk. The caller says what it wants
-    // renamed, never how; the record decides which path that is.
-    // An empty name clears a label and puts the first line back in charge.
-    run: async ({ id, name = "" } = {}) => {
+    // Two renames behind one id: `target: "title"` edits `record.title`
+    // (Rename… / Use first line), while `target: "file"` renames the disk file
+    // (Rename file…). An empty title clears the custom label so line 1 wins.
+    run: async ({ id, name = "", target: renameTarget } = {}) => {
       const target = id ?? store.activeId;
       const record = target ? store.get(target) : undefined;
       if (!record || !target) return false;
-      if (record.kind !== "file") return store.setTitle(target, name);
+      const mode =
+        renameTarget ?? (record.kind === "file" && !record.file?.spaceManaged ? "file" : "title");
+      if (mode === "title") return store.setTitle(target, name);
       try {
         if (!(await store.renameFile(target, name))) return false;
       } catch (err) {
@@ -1334,8 +1344,9 @@ async function start() {
       if (!keyring.isSetUp && !(await run("device.setup"))) return false;
       if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
       const record = store.get(target);
+      const preset = record?.sync ? "space" : "this-device";
       try {
-        await store.encrypt(target, "this-device");
+        await store.encrypt(target, preset);
       } catch (err) {
         // A file that cannot be renamed to `.age` (a taken name, a lost
         // permission) stays as it was; the record was not touched.
@@ -1357,8 +1368,12 @@ async function start() {
       // out of the ciphertext, and nothing else holds it.
       if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
       const record = store.get(target);
-      // A synced note stays encrypted (§27); the row menu never offers this.
-      if (record?.sync) return false;
+      // Notes stored in the app stay encrypted in IndexedDB; only disk files
+      // (local or synced) and old encrypted local scratch notes can decrypt.
+      if (record?.sync && !record.file) return false;
+      if (record?.pin && !(await pin.allow("Decrypting a locked note needs the PIN"))) {
+        return false;
+      }
       try {
         await store.decrypt(target);
       } catch (err) {
@@ -1426,22 +1441,6 @@ async function start() {
       const into = space ?? sync.defaultSpace() ?? (await pickSpace("Sync to which space?"));
       if (!into) return false;
       if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
-      const record = store.get(target);
-      // A synced note is encrypted (§27), and a file holds what the device
-      // writes: it turns into an `.age` file, which deserves one question.
-      if (record?.file && !record.enc) {
-        const answer = await choose({
-          title: "Sync “" + titleOf(record) + "”?",
-          options: [
-            {
-              id: "yes",
-              label: "Encrypt and sync",
-              hint: "The file becomes " + record.file.name + ".age, readable with your devices' keys and the age tool.",
-            },
-          ],
-        });
-        if (answer !== "yes") return false;
-      }
       try {
         await store.attachSync(target, into);
         sidebar?.unhideFor(store.get(target));
@@ -1451,6 +1450,38 @@ async function start() {
         return false;
       }
       return true;
+    },
+  });
+  register({
+    id: "doc.followSpace",
+    title: "Follow space storage",
+    run: async (id) => {
+      const target = id ?? store.activeId;
+      const record = target ? store.get(target) : undefined;
+      if (!record || !target || !record.sync?.space) return false;
+      const space = record.sync.space;
+      const cfg = sync.storageOf(space);
+      if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
+      if (
+        cfg.mode === "folder-plain" &&
+        record.pin &&
+        !(await pin.allow("Storing a locked note as a plain file needs the PIN"))
+      ) {
+        return false;
+      }
+      const wasCustomFile = Boolean(record.file && !record.file.spaceManaged);
+      try {
+        const ok = await store.followSpace(target);
+        if (ok && cfg.mode === "app" && wasCustomFile) {
+          statusbar.notice("kept in app; file left on disk");
+        }
+        await refreshFolders(store.get(target));
+        return ok;
+      } catch (err) {
+        console.log("[vrtti] follow space failed", err);
+        statusbar.notice("could not follow space");
+        return false;
+      }
     },
   });
   register({
@@ -1561,6 +1592,170 @@ async function start() {
     id: "sync.spaceMode",
     title: "Set what this device does with a space",
     run: ({ space, mode }) => sync.setSpaceMode(space, mode),
+  });
+  register({
+    id: "space.storage",
+    title: "Set space storage mode",
+    run: async ({ space, mode }) => {
+      if (!isDesktop || !sync.isMine(space)) return false;
+      if (mode !== "app" && mode !== "folder-plain" && mode !== "folder-enc") return false;
+      const prev = sync.storageOf(space);
+      if (prev.mode === mode) return true;
+      if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
+      if (
+        mode === "folder-plain" &&
+        store.hasPinInSpace(space) &&
+        !(await pin.allow("Storing locked notes as plain files needs the PIN"))
+      ) {
+        return false;
+      }
+
+      /** @type {{ mode: "app" | "folder-plain" | "folder-enc", handleId?: string, path?: string }} */
+      let next = { mode: "app" };
+      /** @type {string | null} */
+      let createdHandleId = null;
+
+      if (mode === "folder-plain" || mode === "folder-enc") {
+        if (prev.mode === "app" || !prev.handleId) {
+          let dir;
+          try {
+            dir = await openDirectoryPicker();
+          } catch (err) {
+            if (/** @type {any} */ (err)?.name !== "AbortError") {
+              console.log("[vrtti] space folder pick failed", err);
+            }
+            return false;
+          }
+          const handleId = crypto.randomUUID();
+          await putHandle({
+            id: handleId,
+            kind: "directory",
+            handle: dir,
+            name: dir.name,
+            addedAt: Date.now(),
+            space,
+          });
+          post("file-handle", { kind: "put", id: handleId });
+          createdHandleId = handleId;
+          next = {
+            mode,
+            handleId,
+            path: isNativeHandle(dir) ? dir.fullPath : dir.name,
+          };
+        } else {
+          const stored = await getHandle(prev.handleId);
+          if (!stored?.handle || !(await isDirectoryReachable(stored.handle))) {
+            statusbar.notice("space folder is not reachable");
+            return false;
+          }
+          next = { mode, handleId: prev.handleId, path: prev.path };
+        }
+      }
+
+      const busy = showBusy("Updating “" + space + "” storage…");
+      try {
+        await sync.setSpaceStorage(space, next);
+        const result = await store.convertSpaceStorage(space, { prev, next });
+        if (mode === "app" && prev.handleId) {
+          await deleteHandle(prev.handleId);
+          post("file-handle", { kind: "delete", id: prev.handleId });
+        }
+        if (result.skipped > 0) {
+          statusbar.notice(
+            result.skipped === 1
+              ? "storage updated; 1 unreadable note skipped"
+              : "storage updated; " + result.skipped + " unreadable notes skipped"
+          );
+        }
+        return true;
+      } catch (err) {
+        console.log("[vrtti] space storage conversion failed", err);
+        await sync.setSpaceStorage(space, prev);
+        if (createdHandleId) {
+          await deleteHandle(createdHandleId);
+          post("file-handle", { kind: "delete", id: createdHandleId });
+        }
+        statusbar.notice("could not change space storage");
+        return false;
+      } finally {
+        busy.close();
+      }
+    },
+  });
+  register({
+    id: "space.changeFolder",
+    title: "Change space folder",
+    run: async (space) => {
+      if (!isDesktop || !sync.isMine(space)) return false;
+      const prev = sync.storageOf(space);
+      if (prev.mode === "app" || !prev.handleId) return false;
+      if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
+      let newDir;
+      try {
+        newDir = await openDirectoryPicker();
+      } catch (err) {
+        if (/** @type {any} */ (err)?.name !== "AbortError") {
+          console.log("[vrtti] change space folder pick failed", err);
+        }
+        return false;
+      }
+      const oldStored = await getHandle(prev.handleId);
+      if (oldStored?.handle && (await sameEntry(oldStored.handle, newDir))) return true;
+      const action = await choose({
+        title: "Change folder for “" + space + "”",
+        options: [
+          {
+            id: "move",
+            label: "Move notes to new folder",
+            hint: "Writes tracked notes in the new folder and deletes old space copies. Other files stay untouched.",
+          },
+          {
+            id: "leave",
+            label: "Leave old copies behind",
+            hint: "Writes tracked notes in the new folder and keeps the old copies where they are.",
+          },
+        ],
+      });
+      if (!action) return false;
+
+      const handleId = crypto.randomUUID();
+      await putHandle({
+        id: handleId,
+        kind: "directory",
+        handle: newDir,
+        name: newDir.name,
+        addedAt: Date.now(),
+        space,
+      });
+      post("file-handle", { kind: "put", id: handleId });
+      const next = {
+        mode: prev.mode,
+        handleId,
+        path: isNativeHandle(newDir) ? newDir.fullPath : newDir.name,
+      };
+      const busy = showBusy("Updating “" + space + "” folder…");
+      try {
+        await sync.setSpaceStorage(space, next);
+        await store.convertSpaceStorage(space, {
+          prev,
+          next,
+          moveFiles: action === "move",
+          preserveNames: true,
+        });
+        await deleteHandle(prev.handleId);
+        post("file-handle", { kind: "delete", id: prev.handleId });
+        return true;
+      } catch (err) {
+        console.log("[vrtti] change space folder failed", err);
+        await sync.setSpaceStorage(space, prev);
+        await deleteHandle(handleId);
+        post("file-handle", { kind: "delete", id: handleId });
+        statusbar.notice("could not change space folder");
+        return false;
+      } finally {
+        busy.close();
+      }
+    },
   });
   register({
     id: "sync.newNotes",
@@ -1719,10 +1914,33 @@ async function start() {
         const target = id ?? store.activeId;
         if (!target) return;
         try {
-          return await store.saveAs(target);
+          const saved = await store.saveAs(target, {
+            authorizePlain: async () => {
+              const rec = store.get(target);
+              if (!rec) return false;
+              if (rec.enc && !keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
+              if (rec.pin && !(await pin.allow("Saving a locked note as plain text needs the PIN"))) {
+                return false;
+              }
+              return true;
+            },
+            authorizeEnc: async () => {
+              if (!keyring.isSetUp && !(await run("device.setup"))) return false;
+              if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
+              return true;
+            },
+          });
+          if (!saved) return null;
+          await refreshFolders(saved.record);
+          const name = saved.record.file?.name ?? "";
+          statusbar.notice(
+            saved.encrypted ? "saved encrypted to " + name : "saved plain to " + name
+          );
+          return saved.record;
         } catch (err) {
           if (err && err.name === "AbortError") return;
           console.log("[vrtti] save to disk failed", err);
+          statusbar.notice("save failed");
         }
       },
     });
@@ -1776,6 +1994,11 @@ async function start() {
       run: async (id) => {
         const target = id ?? store.activeId;
         if (!target) return false;
+        const record = store.get(target);
+        // Plain synced files encrypt into IndexedDB when unlinked into the app.
+        if (record?.sync && !record.enc && !keyring.isUnlocked && !(await run("crypto.unlock"))) {
+          return false;
+        }
         try {
           return Boolean(await store.unlinkFile(target));
         } catch (err) {

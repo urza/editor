@@ -412,8 +412,11 @@ export function mountSidebar(store, folders, sync, workspaces) {
   /** @type {string | null} */
   let renamingId = null;
 
-  /** @param {BufferRecord} record */
-  function startRename(record) {
+  /**
+   * @param {BufferRecord} record
+   * @param {"file" | "title"} [target]
+   */
+  function startRename(record, target = "title") {
     // The row is looked up here, not held from the click: a redraw between
     // opening the menu and picking Rename would leave a detached element, and
     // the input would go into a row nobody can see.
@@ -425,14 +428,27 @@ export function mountSidebar(store, folders, sync, workspaces) {
     const input = document.createElement("input");
     input.className = "buffer-rename";
     input.type = "text";
-    input.value = titleOf(record);
+    input.value = target === "file" && record.file ? record.file.name : titleOf(record);
     input.spellcheck = false;
     titleEl.replaceWith(input);
     input.focus();
-    // Select the name without its extension: a rename almost never means to
-    // change the file type.
-    const dot = input.value.lastIndexOf(".");
-    input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+    if (target === "file") {
+      // Select the stem before `.md.age`, `.age`, or the file extension: a
+      // file rename almost never means to change the file type.
+      let stemEnd = input.value.length;
+      if (/\.md\.age$/i.test(input.value)) stemEnd = input.value.length - 7;
+      else if (/\.age$/i.test(input.value)) {
+        const inner = input.value.slice(0, -4);
+        const dot = inner.lastIndexOf(".");
+        stemEnd = dot > 0 ? dot : inner.length;
+      } else {
+        const dot = input.value.lastIndexOf(".");
+        if (dot > 0) stemEnd = dot;
+      }
+      input.setSelectionRange(0, stemEnd);
+    } else {
+      input.setSelectionRange(0, input.value.length);
+    }
 
     let done = false;
     /** @param {boolean} commit */
@@ -444,7 +460,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
       // Redraw first: the row must come back from the record whatever happens
       // next, including a rename the store refuses.
       render();
-      if (commit) run("buffer.rename", { id: record.id, name });
+      if (commit) run("buffer.rename", { id: record.id, name, target });
     }
 
     input.addEventListener("keydown", (event) => {
@@ -465,10 +481,11 @@ export function mountSidebar(store, folders, sync, workspaces) {
    * Behind the PIN the row says "Locked note" (§27): the rename box would
    * start with that, and a blur would save it as the title. So the PIN first.
    * @param {BufferRecord} record
+   * @param {"file" | "title"} [target]
    */
-  async function renameAfterPin(record) {
+  async function renameAfterPin(record, target = "title") {
     if (store.isPinLocked(record.id) && !(await run("pin.unlock"))) return;
-    startRename(store.get(record.id) ?? record);
+    startRename(store.get(record.id) ?? record, target);
   }
 
   // ---- Menus ---------------------------------------------------------------
@@ -489,10 +506,28 @@ export function mountSidebar(store, folders, sync, workspaces) {
     const items = [];
 
     if (record.kind === "file" && record.file) {
+      if (record.file.spaceManaged) {
+        items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record, "title") });
+        if (record.title) {
+          items.push({
+            label: "Use first line",
+            icon: "firstLine",
+            act: () => run("buffer.rename", { id: record.id, name: "", target: "title" }),
+          });
+        }
+      }
       // No item at all where the browser cannot rename a file in place: an
       // entry that silently does nothing is worse than a missing one.
       if (store.canRenameFile(record)) {
-        items.push({ label: "Rename file…", icon: "rename", act: () => renameAfterPin(record) });
+        items.push({ label: "Rename file…", icon: "rename", act: () => renameAfterPin(record, "file") });
+      }
+      if (hasDisk) {
+        items.push({
+          label: "Save to disk…",
+          icon: "save",
+          hint: "Plain .md, or end in .age to encrypt",
+          act: () => run("file.saveAs", record.id),
+        });
       }
       // The inverse of Save to disk (architecture.md §23), and the way out of
       // a file that is gone for good.
@@ -514,12 +549,20 @@ export function mountSidebar(store, folders, sync, workspaces) {
         }
       }
     } else {
-      items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record) });
+      items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record, "title") });
       if (record.title) {
         items.push({
           label: "Use first line",
           icon: "firstLine",
-          act: () => run("buffer.rename", { id: record.id, name: "" }),
+          act: () => run("buffer.rename", { id: record.id, name: "", target: "title" }),
+        });
+      }
+      if (hasDisk) {
+        items.push({
+          label: "Save to disk…",
+          icon: "save",
+          hint: "Plain .md, or end in .age to encrypt",
+          act: () => run("file.saveAs", record.id),
         });
       }
     }
@@ -558,26 +601,50 @@ export function mountSidebar(store, folders, sync, workspaces) {
     if (record.sync && sync?.isConfigured) {
       items.push({ label: "History…", icon: "history", act: () => run("doc.history", record.id) });
     }
+    if (store.hasSpaceOverride(record) && record.sync?.space) {
+      const storage = sync?.storageOf(record.sync.space);
+      const hint =
+        storage?.mode === "folder-enc"
+          ? "Store encrypted in " + record.sync.space + " folder"
+          : storage?.mode === "folder-plain"
+            ? "Store plain in " + record.sync.space + " folder"
+            : "Keep encrypted in the app";
+      items.push({
+        label: "Follow space",
+        icon: "sync",
+        hint,
+        act: () => run("doc.followSpace", record.id),
+      });
+    }
     // Two labels, not one checked item: "Decrypt" says what the click does,
-    // and a check mark did not. A synced note stays encrypted (§27), so it
-    // gets neither; a local note gets Decrypt only, for an old encrypted one.
-    if (!record.sync) {
-      if (record.kind === "file" && record.file) {
-        items.push(
-          store.canEncryptFile(record)
-            ? record.enc
-              ? { label: "Decrypt", icon: "unlock", hint: "Stores the file readable again", act: () => run("doc.decrypt", record.id) }
-              : { label: "Encrypt", icon: "lock", hint: "For this device and the recovery key", act: () => run("doc.encrypt", record.id) }
-            : {
-                label: record.enc ? "Decrypt" : "Encrypt",
-                icon: record.enc ? "unlock" : "lock",
-                disabled: true,
-                hint: "Needs Chrome, Edge or the desktop app",
+    // and a check mark did not. Both local and synced disk files can toggle
+    // between plain .md and encrypted .age; in-app synced notes always stay
+    // encrypted in IndexedDB.
+    if (record.kind === "file" && record.file) {
+      items.push(
+        store.canEncryptFile(record)
+          ? record.enc
+            ? {
+                label: "Decrypt",
+                icon: "unlock",
+                hint: record.sync ? "Stores this file readable on disk" : "Stores the file readable again",
+                act: () => run("doc.decrypt", record.id),
               }
-        );
-      } else if (record.enc) {
-        items.push({ label: "Decrypt", icon: "unlock", hint: "Stores the text readable again", act: () => run("doc.decrypt", record.id) });
-      }
+            : {
+                label: "Encrypt",
+                icon: "lock",
+                hint: record.sync ? "Stores this file encrypted on disk (.age)" : "For this device and the recovery key",
+                act: () => run("doc.encrypt", record.id),
+              }
+          : {
+              label: record.enc ? "Decrypt" : "Encrypt",
+              icon: record.enc ? "unlock" : "lock",
+              disabled: true,
+              hint: "Needs Chrome, Edge or the desktop app",
+            }
+      );
+    } else if (!record.sync && record.enc) {
+      items.push({ label: "Decrypt", icon: "unlock", hint: "Stores the text readable again", act: () => run("doc.decrypt", record.id) });
     }
     items.push(
       record.pin

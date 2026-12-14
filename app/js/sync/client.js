@@ -20,7 +20,7 @@ import { clearRemotes, deleteSetting, getRemotes, getSetting, putSetting } from 
 import { on, post } from "../model/channel.js";
 import { KEYRING_ID, KEYRING_SPACE, SETTINGS_ID } from "../model/docs.js";
 import { isSystemRecord } from "../model/lifecycle.js";
-import { hasDisk } from "../model/capabilities.js";
+import { hasDisk, isDesktop } from "../model/capabilities.js";
 import { LIMITS, isNoAnswer, limitSignal } from "../model/timelimit.js";
 import { entryKey } from "../crypto/keyring.js";
 import { sha256Hex } from "../crypto/sign.js";
@@ -46,6 +46,9 @@ const CONFIG_KEY = "sync.config";
 // The device's mode per space ('tab' or 'list') and one pull cursor per
 // space (§25).
 const SPACES_KEY = "sync.spaces";
+// Per-device desktop storage mode per space ('app', 'folder-plain', 'folder-enc').
+// Never synced; phones and browsers always use 'app'.
+const SPACE_STORAGE_KEY = "sync.spaceStorage";
 const CURSORS_KEY = "sync.cursors";
 // One-time migration flag: reset cursors for legacy "Titles only" spaces and
 // clear the obsolete `remote` stub store so every space downloads full bodies.
@@ -205,6 +208,11 @@ export function createSyncClient({ store, keyring }) {
   let cursorsUrl = "";
   /** @type {Record<string, StoredMode>} */
   let modes = dict();
+  /**
+   * @typedef {{ mode: "app" | "folder-plain" | "folder-enc", handleId?: string, path?: string }} SpaceStorage
+   * @type {Record<string, SpaceStorage>}
+   */
+  let spaceStorage = dict();
   /** The "New notes" space as stored; null is Local only. @type {string | null} */
   let newNotes = null;
   /** @type {Record<string, SpaceLog>} */
@@ -1768,9 +1776,73 @@ export function createSyncClient({ store, keyring }) {
   }
 
   /**
-   * Open as tabs or Titles only (§25). Any window can call this. It only
-   * writes the setting; the leader's reload resets the cursor of a space
-   * that turned to tabs, because it owns the cursors.
+   * Local storage mode of a space on this device. Phones and browsers always
+   * store spaces in the app.
+   * @param {string} space
+   * @returns {SpaceStorage}
+   */
+  function storageOf(space) {
+    if (!isDesktop || !space || !Object.hasOwn(spaceStorage, space)) {
+      return { mode: "app" };
+    }
+    const entry = spaceStorage[space];
+    if (
+      (entry.mode === "folder-plain" || entry.mode === "folder-enc") &&
+      typeof entry.handleId === "string" &&
+      entry.handleId
+    ) {
+      return { ...entry };
+    }
+    return { mode: "app" };
+  }
+
+  /**
+   * Store the per-device desktop storage mode for `space` and broadcast the
+   * setting change to sibling windows. Never synced to other devices.
+   * @param {string} space
+   * @param {SpaceStorage} entry
+   */
+  async function setSpaceStorage(space, entry) {
+    if (!isDesktop || !isValidSpace(space)) return false;
+    const next = dict(spaceStorage);
+    if (entry.mode === "app") {
+      delete next[space];
+    } else if (
+      (entry.mode === "folder-plain" || entry.mode === "folder-enc") &&
+      typeof entry.handleId === "string" &&
+      entry.handleId
+    ) {
+      next[space] = {
+        mode: entry.mode,
+        handleId: entry.handleId,
+        ...(entry.path ? { path: entry.path } : {}),
+      };
+    } else {
+      return false;
+    }
+    spaceStorage = next;
+    await putSetting(SPACE_STORAGE_KEY, { ...next });
+    post("setting", { key: SPACE_STORAGE_KEY });
+    events.dispatchEvent(new CustomEvent("spaces"));
+    return true;
+  }
+
+  /**
+   * Clear any stored folder entry for `space` (for example after loseSpace).
+   * @param {string} space
+   */
+  async function clearSpaceStorage(space) {
+    if (!Object.hasOwn(spaceStorage, space)) return;
+    const next = dict(spaceStorage);
+    delete next[space];
+    spaceStorage = next;
+    await putSetting(SPACE_STORAGE_KEY, { ...next });
+    post("setting", { key: SPACE_STORAGE_KEY });
+    events.dispatchEvent(new CustomEvent("spaces"));
+  }
+
+  /**
+   * Open as tabs or Keep in drawer (§25). Any window can call this.
    * @param {string} space @param {StoredMode} mode
    * @returns {Promise<boolean>} false for a refused change
    */
@@ -1845,6 +1917,24 @@ export function createSyncClient({ store, keyring }) {
     modes = dict();
     for (const [name, mode] of Object.entries((await getSetting(SPACES_KEY)) ?? {})) {
       if (isValidSpace(name) && (mode === "tab" || mode === "list")) modes[name] = mode;
+    }
+    spaceStorage = dict();
+    if (isDesktop) {
+      for (const [name, entry] of Object.entries((await getSetting(SPACE_STORAGE_KEY)) ?? {})) {
+        if (
+          isValidSpace(name) &&
+          entry &&
+          (entry.mode === "folder-plain" || entry.mode === "folder-enc") &&
+          typeof entry.handleId === "string" &&
+          entry.handleId
+        ) {
+          spaceStorage[name] = {
+            mode: entry.mode,
+            handleId: entry.handleId,
+            ...(typeof entry.path === "string" && entry.path ? { path: entry.path } : {}),
+          };
+        }
+      }
     }
     logs = dict();
     for (const [name, entry] of Object.entries((await getSetting(LOGS_KEY)) ?? {})) {
@@ -2125,7 +2215,20 @@ export function createSyncClient({ store, keyring }) {
   // picks up a new server, default, mode or log without a reload, and a window
   // that does not run the schedule still answers modeOf() and defaultSpace().
   on("setting", ({ key }) => {
-    if (![CONFIG_KEY, SPACES_KEY, NEW_NOTES_KEY, LOGS_KEY, INVITES_KEY, INTRODUCTIONS_KEY, JOINING_KEY].includes(key)) return;
+    if (
+      ![
+        CONFIG_KEY,
+        SPACES_KEY,
+        SPACE_STORAGE_KEY,
+        NEW_NOTES_KEY,
+        LOGS_KEY,
+        INVITES_KEY,
+        INTRODUCTIONS_KEY,
+        JOINING_KEY,
+      ].includes(key)
+    ) {
+      return;
+    }
     reloadSettings().catch((err) => console.log("[vrtti] sync settings reload failed", err));
   });
 
@@ -2178,6 +2281,9 @@ export function createSyncClient({ store, keyring }) {
     // Spaces (architecture.md §25, §27).
     isMine,
     modeOf,
+    storageOf,
+    setSpaceStorage,
+    clearSpaceStorage,
     defaultSpace,
     recipients,
     knownRecipients,

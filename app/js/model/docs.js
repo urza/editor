@@ -49,11 +49,16 @@ import {
   MAIN_WORKSPACE,
 } from "../storage/idb.js";
 import {
+  canRemoveFile,
   ensurePermission,
+  fileIn,
+  isDirectoryReachable,
   lastModified,
+  listDirectory,
   permissionState,
   readFile,
   readFileBytes,
+  removeFile,
   sameEntry,
   saveFilePicker,
   writeFile,
@@ -74,6 +79,7 @@ import { needsReencrypt } from "../crypto/spaces.js";
 import { detectFromName, isLang } from "../editor/lang.js";
 import { on, post } from "./channel.js";
 import { isRecentExpired, isSystemRecord, TRASH_KEEP } from "./lifecycle.js";
+import { buildSlug, pickSpaceFileName, stemOfSpaceFile } from "./spacefiles.js";
 import { emptySettings, joinCopies, mergeSettings, readSettings } from "./spellsettings.js";
 
 /** @typedef {import("../storage/idb.js").BufferRecord} BufferRecord */
@@ -102,6 +108,8 @@ import { emptySettings, joinCopies, mergeSettings, readSettings } from "./spells
  * @property {() => boolean} [isLeader]  Whether this window holds the sync lock.
  * @property {() => void} [syncNow]  Ask the sync client to run a sync round.
  * @property {(id: string) => Promise<any>} [fetchDoc]  Fetch latest revision of one doc.
+ * @property {(space: string) => { mode: "app" | "folder-plain" | "folder-enc", handleId?: string, path?: string }} [storageOf]
+ * @property {(space: string) => Promise<void>} [clearSpaceStorage]
  */
 
 // Fixed id, not a UUID: every device must arrive at the same record so sync
@@ -230,9 +238,19 @@ export function titleOf(record) {
   // A locked note shows no first line: that line can hold the secret (§27).
   if (isPinLocked(record)) return "Locked note";
 
-  // A file-backed buffer is named by its file. Deriving the title from the
-  // first line would rename someone's file every time they edit line 1.
-  if (record.kind === "file" && record.file) return record.file.name;
+  // Custom disk files are named by their file name; space-folder files use
+  // timestamped names on disk and show their custom title or first line instead.
+  if (record.kind === "file" && record.file && !record.file.spaceManaged) {
+    return record.file.name;
+  }
+
+  // Trashed custom disk files (such as encrypted local files lacking firstLine)
+  // keep their filename as title in Trash.
+  if (record.trashedAt && record.trashedFile && record.trashedFile.kind === "custom") {
+    return record.trashedFile.name;
+  }
+
+  if (liveFirstLines.has(record)) return liveFirstLines.get(record) || "untitled";
 
   // An encrypted note: `content` is ciphertext, so its first line is a row of
   // base64. The device keeps the first line of the text it last read or
@@ -243,8 +261,11 @@ export function titleOf(record) {
     return "encrypted";
   }
 
-  if (liveFirstLines.has(record)) return liveFirstLines.get(record) || "untitled";
-  return firstLineTitle(record.content) || "untitled";
+  if (typeof record.content === "string") {
+    return firstLineTitle(record.content) || "untitled";
+  }
+  if (record.firstLine !== undefined) return record.firstLine || "untitled";
+  return "untitled";
 }
 
 /**
@@ -274,6 +295,8 @@ export function createDocStore({
     logSeq: () => 0,
     isLeader: () => true,
     syncNow: () => {},
+    storageOf: () => ({ mode: "app" }),
+    clearSpaceStorage: async () => {},
   },
   workspaces,
 }) {
@@ -301,6 +324,20 @@ export function createDocStore({
   // the one the app actually calls, loaded once at start.
   /** @type {Map<string, any>} */
   const handles = new Map();
+  // Space-folder directory handles (kept separate from file `handles` so
+  // `bufferForHandle` and `handleFor` never mix directory handles with files).
+  /** @type {Map<string, any>} */
+  const spaceDirs = new Map();
+  // Per-buffer async queue serializing space-folder file creation, writes, and
+  // the one-time first-line rename so concurrent operations never race.
+  /** @type {Map<string, Promise<any>>} */
+  const fileOps = new Map();
+  // Buffers whose editor cursor has already moved past line 1 while unwritten.
+  /** @type {Set<string>} */
+  const line1Exited = new Set();
+  // Waiters for cross-window "flush-all" before bulk space-storage conversions.
+  /** @type {Map<string, (from: string) => void>} */
+  const flushWaiters = new Map();
   // handleIds whose permission is not "granted" right now. A stored handle
   // loses its grant on restart unless the PWA holds "allow on every visit".
   /** @type {Set<string>} */
@@ -364,22 +401,163 @@ export function createDocStore({
     return spaces.isLeader ? spaces.isLeader() : true;
   }
 
+  /** Storage config for `space` on this device (defaults to in-app). @param {string} space */
+  function storageOf(space) {
+    return spaces.storageOf ? spaces.storageOf(space) : { mode: /** @type {"app"} */ ("app") };
+  }
+
+  /**
+   * Load and cache the directory handle backing a desktop space folder.
+   * @param {string} space
+   * @returns {Promise<any | null>}
+   */
+  async function spaceDirHandle(space) {
+    const cfg = storageOf(space);
+    if (!cfg || cfg.mode === "app" || !cfg.handleId) return null;
+    if (spaceDirs.has(cfg.handleId)) return spaceDirs.get(cfg.handleId);
+    const stored = await getHandle(cfg.handleId).catch(() => undefined);
+    if (!stored?.handle) return null;
+    spaceDirs.set(cfg.handleId, stored.handle);
+    return stored.handle;
+  }
+
+  /**
+   * List a space folder once and return lowercase entry names for
+   * case-insensitive collision picking.
+   * @param {any} dir
+   * @param {string} [excludeName]
+   * @returns {Promise<Set<string>>}
+   */
+  async function folderLowerNames(dir, excludeName) {
+    const entries = await listDirectory(dir);
+    const set = new Set(entries.map((e) => e.name.toLowerCase()));
+    if (excludeName) set.delete(excludeName.toLowerCase());
+    return set;
+  }
+
+  /**
+   * Serialize file creation, writes, and one-time first-line rename per buffer.
+   * @template T @param {string} id @param {() => Promise<T>} fn @returns {Promise<T>}
+   */
+  function runFileOp(id, fn) {
+    const prev = fileOps.get(id) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    fileOps.set(id, next);
+    next.finally(() => {
+      if (fileOps.get(id) === next) fileOps.delete(id);
+    });
+    return next;
+  }
+
+  /**
+   * Whether a synced note currently deviates from its space's storage place or
+   * disk form (so the row menu shows "Follow space").
+   * @param {BufferRecord | undefined} record
+   */
+  function hasSpaceOverride(record) {
+    if (!record || !record.sync || isSystemRecord(record) || record.trashedAt) return false;
+    if (!record.spaceOverride) return false;
+    const cfg = storageOf(spaceOf(record));
+    const actualPlace = !record.file
+      ? "app"
+      : record.file.spaceManaged
+        ? "space-folder"
+        : "custom-file";
+    const actualForm = record.enc ? "enc" : "plain";
+    if (cfg.mode === "app") return actualPlace !== "app";
+    const wantForm = cfg.mode === "folder-enc" ? "enc" : "plain";
+    return actualPlace !== "space-folder" || actualForm !== wantForm;
+  }
+
+  /**
+   * Whether an unwritten new note should create its initial `yyyy-MM-dd-HH-mm`
+   * space-folder file on first edit.
+   * @param {BufferRecord | undefined} record
+   */
+  function needsSpaceFolderCreation(record) {
+    if (
+      !record ||
+      record.file ||
+      record.spaceOverride ||
+      !record.sync ||
+      isSystemRecord(record) ||
+      record.trashedAt ||
+      record.sync.tombstone
+    ) {
+      return false;
+    }
+    const cfg = storageOf(spaceOf(record));
+    return cfg.mode === "folder-plain" || cfg.mode === "folder-enc";
+  }
+
+  /**
+   * Initialize a brand-new empty note for `space` in memory without creating a
+   * disk file yet. Closing before any edit discards it with zero disk I/O.
+   * @param {BufferRecord} record @param {string} space
+   */
+  async function initNewSpaceRecord(record, space) {
+    const cfg = storageOf(space);
+    if (cfg.mode === "folder-plain") {
+      record.sync = { rev: 0, dirty: false, space };
+      record.firstLine = "";
+      return;
+    }
+    await sealForSpace(record, space);
+    // Held back from sync until the first edit or custom title (`dirtyRecords`
+    // also guards `rev === 0 && isEmpty(b)`).
+    if (record.sync) record.sync.dirty = false;
+  }
+
   on("file-handle", ({ kind, id }) => {
     if (!id) return;
     if (kind === "delete") {
       handles.delete(id);
+      spaceDirs.delete(id);
       needsPermission.delete(id);
       return;
     }
     if (kind === "put") {
       void getHandle(id).then((stored) => {
-        if (stored?.handle) {
+        if (!stored?.handle) return;
+        if (stored.kind === "directory" && stored.space) {
+          spaceDirs.set(id, stored.handle);
+        } else if (stored.kind !== "directory") {
           handles.set(id, stored.handle);
           needsPermission.delete(id);
         }
       });
     }
   });
+
+  on("flush-all", ({ reqId }) => {
+    void flushAll().finally(() => post("flushed-all", { reqId, from: workspaces.id }));
+  });
+
+  on("flushed-all", ({ reqId, from }) => {
+    flushWaiters.get(reqId)?.(from);
+  });
+
+  /** Flush pending saves in this window and every live sibling window. */
+  async function flushAllWindows() {
+    await flushAll();
+    const live = await workspaces.liveSet();
+    const pending = new Set([...live].filter((id) => id !== workspaces.id));
+    if (pending.size === 0) return;
+    await new Promise((resolve) => {
+      const reqId = crypto.randomUUID();
+      const finish = () => {
+        clearTimeout(timer);
+        flushWaiters.delete(reqId);
+        resolve(undefined);
+      };
+      const timer = setTimeout(finish, 500);
+      flushWaiters.set(reqId, (from) => {
+        pending.delete(from);
+        if (pending.size === 0) finish();
+      });
+      post("flush-all", { reqId });
+    });
+  }
 
   /**
    * Flatten any pending CodeMirror `Text` rope for `id` into `plain` (encrypted)
@@ -1241,6 +1419,501 @@ export function createDocStore({
   }
 
   /**
+   * Create the first disk file for a newly typed note in a folder-backed space.
+   * Starts as `yyyy-MM-dd-HH-mm.md` (or `.md.age`) with `needsFirstLineRename`
+   * unless the cursor has already moved past line 1 or a title is set.
+   * @param {BufferRecord} record
+   * @param {{ includeSlug?: boolean }} [opts]
+   */
+  async function createSpaceFolderFile(record, { includeSlug = false } = {}) {
+    const id = record.id;
+    const space = spaceOf(record);
+    const cfg = storageOf(space);
+    const wantEnc = cfg.mode === "folder-enc";
+    const dir = await spaceDirHandle(space);
+    if (!dir || !(await isDirectoryReachable(dir))) {
+      throw new UnavailableError("missing", "space folder not reachable for " + space);
+    }
+    const text = record.enc ? (plain.get(id) ?? (await plainOf(record))) : (record.content ?? "");
+    if (text === undefined) throw new Error("cannot read note text for space folder");
+    let diskContent = text;
+    if (wantEnc) {
+      if (!keyring.isUnlocked) throw new UnavailableError("locked", "keyring locked");
+      if (!record.enc) record.enc = codec.newEncMeta("space");
+      diskContent = await encodeFor(record, text);
+      plain.set(id, text);
+    } else {
+      delete record.enc;
+      plain.delete(id);
+      record.firstLine = firstLineTitle(text);
+    }
+    const ext = wantEnc ? ".md.age" : ".md";
+    const existingLower = await folderLowerNames(dir);
+    const slugReady = includeSlug && Boolean(buildSlug({ title: record.title, text }));
+    const fileName = pickSpaceFileName({
+      createdAt: record.createdAt,
+      title: record.title,
+      text,
+      ext,
+      existingLower,
+      includeSlug: slugReady,
+    });
+    const handle = await fileIn(dir, fileName);
+    const written = await writeFile(handle, diskContent);
+    const mtime = typeof written?.mtime === "number" ? written.mtime : await lastModified(handle);
+    await linkFile(record, handle);
+    if (record.file) {
+      record.file.mtime = mtime;
+      record.file.spaceManaged = true;
+      if (!slugReady) record.file.needsFirstLineRename = true;
+    }
+    if (slugReady) line1Exited.delete(id);
+    if (record.langSource !== "user") {
+      record.lang = detectFromName(fileName);
+      record.langSource = "auto";
+    }
+    record.content = diskContent;
+    if (record.sync) {
+      record.sync.dirty = true;
+      delete record.sync.rewrap;
+    }
+    await persist({ ...record });
+    if (id === activeId && !saveTimers.has(id)) emit("save", { status: "saved" });
+    emit("change");
+    return true;
+  }
+
+  /**
+   * Perform the one-time rename from `yyyy-MM-dd-HH-mm.md` to
+   * `yyyy-MM-dd-HH-mm-slug.md` once line 1 has text (triggered on first cursor
+   * exit from line 1 or on first close). Serialized via `runFileOp`.
+   * @param {string} id
+   */
+  async function maybeRenameFromFirstLine(id) {
+    const record = buffers.get(id);
+    if (!record || !record.file?.spaceManaged || !record.file.needsFirstLineRename) return false;
+    materialize(id);
+    const text = record.enc
+      ? (plain.get(id) ?? (await plainOf(record, await body(id).catch(() => undefined))))
+      : (typeof record.content === "string" ? record.content : await body(id).catch(() => ""));
+    const slug = buildSlug({ title: record.title, text: text ?? "" });
+    if (!slug) return false;
+    const handle = handleFor(record);
+    const dir = await spaceDirHandle(spaceOf(record));
+    if (!handle || !dir) return false;
+    if (!(await isDirectoryReachable(dir))) return false;
+    const ext = wantsEncryptedDisk(record) ? ".md.age" : ".md";
+    const existingLower = await folderLowerNames(dir, record.file.name);
+    const nextName = pickSpaceFileName({
+      createdAt: record.createdAt,
+      title: record.title,
+      text: text ?? "",
+      ext,
+      existingLower,
+      includeSlug: true,
+    });
+    if (nextName !== record.file.name) {
+      await moveFile(record, handle, nextName);
+    }
+    delete record.file.needsFirstLineRename;
+    line1Exited.delete(id);
+    await persist({ ...record });
+    emit("change");
+    return true;
+  }
+
+  /**
+   * Called by editor.js when the main cursor leaves line 1 (`prevLine === 1 &&
+   * headLine > 1`). Schedules the one-time first-line rename behind any
+   * in-flight writeStage for this buffer.
+   * @param {string} id
+   */
+  function notifyLine1Exit(id) {
+    const record = buffers.get(id);
+    if (!record) return;
+    if (!record.file && needsSpaceFolderCreation(record)) {
+      line1Exited.add(id);
+      return;
+    }
+    if (record.file?.spaceManaged && record.file.needsFirstLineRename) {
+      line1Exited.add(id);
+      void runFileOp(id, () =>
+        maybeRenameFromFirstLine(id).catch((err) =>
+          console.log("[vrtti] first-line rename skipped:", id, err)
+        )
+      );
+    }
+  }
+
+  /**
+   * Shared placement helper for space notes across remote pulls, Sync to space,
+   * sync.all, Move to space, Follow space, bulk space storage conversions, and
+   * Restore/revival. Moves or converts `record` into `space`'s current storage
+   * mode (`app`, `folder-plain`, or `folder-enc`) and clears `spaceOverride`.
+   *
+   * @param {BufferRecord} record
+   * @param {{
+   *   space?: string,
+   *   text?: string,
+   *   wireCiphertext?: string,
+   *   existingLower?: Set<string>,
+   *   persistRecord?: boolean,
+   *   keepOldFile?: boolean,
+   *   sameFolderSwitch?: boolean,
+   *   preserveName?: boolean,
+   *   forcePlaintextDirty?: boolean,
+   * }} [opts]
+   */
+  async function placeInSpace(record, opts = {}) {
+    const id = record.id;
+    const space = opts.space ?? spaceOf(record);
+    const cfg = storageOf(space);
+    const persistRecord = opts.persistRecord !== false;
+    materialize(id);
+
+    const oldFile = record.file;
+    const oldHandle = handleFor(record);
+
+    if (cfg.mode === "app") {
+      // Target: encrypted in IndexedDB, no disk file.
+      let ciphertext = opts.wireCiphertext;
+      let decoded = opts.text;
+      if (ciphertext === undefined) {
+        if (record.enc && record.enc.preset === "space" && record.sync?.space === space && !opts.forcePlaintextDirty) {
+          ciphertext = buffers.has(id) ? await body(id) : (record.content ?? "");
+          if (decoded === undefined && plain.has(id)) decoded = plain.get(id);
+        } else {
+          if (decoded === undefined) {
+            const raw = buffers.has(id) ? await body(id) : (record.content ?? "");
+            decoded = record.enc ? await plainOf(record, raw) : raw;
+          }
+          if (decoded === undefined) {
+            // Unreadable courier note: keep existing ciphertext if we have it.
+            if (record.enc) {
+              ciphertext = buffers.has(id) ? await body(id) : (record.content ?? "");
+            } else {
+              throw new Error("placeInSpace: cannot read note");
+            }
+          } else {
+            if (!keyring.isUnlocked) throw new UnavailableError("locked", "keyring locked");
+            const prevSeq = wireSpaceSeq(record);
+            const nextEnc = codec.newEncMeta("space");
+            const probe = { ...record, enc: nextEnc, sync: { ...(record.sync ?? { rev: 0, dirty: false }), space } };
+            ciphertext = await encodeFor(probe, decoded);
+            record.enc = probe.enc;
+            record.firstLine = probe.firstLine;
+            if (!record.enc.spaceSeq && prevSeq) record.enc.spaceSeq = prevSeq;
+          }
+        }
+      } else if (!record.enc) {
+        record.enc = { v: 1, preset: "space", spaceSeq: wireSpaceSeq(record) };
+      }
+      if (oldFile) {
+        if (!opts.keepOldFile && oldFile.spaceManaged && oldHandle) {
+          await removeFile(oldHandle).catch((err) => {
+            if (err?.name !== "NotFoundError") {
+              console.log("[vrtti] removing old space file failed:", oldFile.name, err);
+            }
+          });
+        }
+        handles.delete(oldFile.handleId);
+        needsPermission.delete(oldFile.handleId);
+        await deleteHandle(oldFile.handleId);
+        post("file-handle", { kind: "delete", id: oldFile.handleId });
+        delete record.file;
+      }
+      record.kind = "scratch";
+      record.content = ciphertext ?? "";
+      delete record.spaceOverride;
+      if (decoded !== undefined && isMyTab(id)) plain.set(id, decoded);
+      else if (!isMyTab(id)) plain.delete(id);
+      if (record.sync) delete record.sync.spaceSeq;
+      if (persistRecord) await persist({ ...record });
+      return record;
+    }
+
+    // Target: desktop space folder ("folder-plain" or "folder-enc").
+    const wantEnc = cfg.mode === "folder-enc";
+    const ext = wantEnc ? ".md.age" : ".md";
+    const dir = await spaceDirHandle(space);
+    if (!dir || !(await isDirectoryReachable(dir))) {
+      throw new UnavailableError("missing", "space folder not reachable for " + space);
+    }
+
+    // Resolve plaintext and/or ciphertext needed for the target disk form.
+    let decoded = opts.text;
+    let ciphertext = opts.wireCiphertext;
+    const prevSpaceSeq = wireSpaceSeq(record);
+
+    if (wantEnc) {
+      if (
+        ciphertext === undefined &&
+        record.enc &&
+        record.enc.preset === "space" &&
+        record.sync?.space === space &&
+        !opts.forcePlaintextDirty
+      ) {
+        const raw = buffers.has(id) ? await body(id) : (record.content ?? "");
+        if (age.isArmored(raw)) ciphertext = raw;
+      }
+      if (decoded === undefined && (ciphertext === undefined || !oldFile?.spaceManaged || !opts.preserveName)) {
+        const raw = ciphertext ?? (buffers.has(id) ? await body(id) : (record.content ?? ""));
+        decoded = record.enc ? await plainOf(record, raw) : raw;
+      }
+      if (ciphertext === undefined) {
+        if (decoded === undefined) throw new Error("placeInSpace: cannot read note for encryption");
+        if (!keyring.isUnlocked) throw new UnavailableError("locked", "keyring locked");
+        const probe = {
+          ...record,
+          enc: codec.newEncMeta("space"),
+          sync: { ...(record.sync ?? { rev: 0, dirty: false }), space },
+        };
+        ciphertext = await encodeFor(probe, decoded);
+        record.enc = probe.enc;
+        record.firstLine = probe.firstLine;
+      } else if (!record.enc) {
+        record.enc = { v: 1, preset: "space", spaceSeq: prevSpaceSeq };
+      }
+      if (decoded !== undefined) record.firstLine = firstLineTitle(decoded);
+    } else {
+      // Target is plain UTF-8 `.md`: must have readable plaintext.
+      if (decoded === undefined) {
+        const raw = ciphertext ?? (buffers.has(id) ? await body(id) : (record.content ?? ""));
+        decoded = record.enc ? await plainOf(record, raw) : raw;
+      }
+      if (decoded === undefined) {
+        throw new codec.LockedError("cannot decrypt note for plain space folder");
+      }
+    }
+
+    const diskContent = wantEnc ? /** @type {string} */ (ciphertext) : /** @type {string} */ (decoded);
+
+    // Same-folder plain <-> encrypted conversion rewrites and renames in place
+    // so existing filenames keep their stem.
+    if (opts.sameFolderSwitch && oldFile?.spaceManaged && oldHandle && canRenameFile(record)) {
+      const existingLower = opts.existingLower ?? (await folderLowerNames(dir, oldFile.name));
+      existingLower.delete(oldFile.name.toLowerCase());
+      const preferredStem = stemOfSpaceFile(oldFile.name);
+      const nextName = pickSpaceFileName({
+        createdAt: record.createdAt,
+        title: record.title,
+        text: decoded ?? record.firstLine ?? "",
+        ext,
+        existingLower,
+        preferredStem,
+      });
+      if (wantEnc) {
+        const previousName = oldFile.name;
+        if (nextName !== previousName) await moveFile(record, oldHandle, nextName);
+        try {
+          const written = await writeFile(oldHandle, diskContent);
+          record.file.mtime =
+            typeof written?.mtime === "number" ? written.mtime : await lastModified(oldHandle);
+        } catch (err) {
+          if (nextName !== previousName) await moveFile(record, oldHandle, previousName).catch(() => {});
+          throw err;
+        }
+        if (decoded !== undefined && isMyTab(id)) plain.set(id, decoded);
+        else if (!isMyTab(id)) plain.delete(id);
+        if (record.sync) delete record.sync.spaceSeq;
+      } else {
+        const written = await writeFile(oldHandle, diskContent);
+        record.file.mtime =
+          typeof written?.mtime === "number" ? written.mtime : await lastModified(oldHandle);
+        if (nextName !== oldFile.name) await moveFile(record, oldHandle, nextName);
+        delete record.enc;
+        plain.delete(id);
+        if (record.sync) record.sync.spaceSeq = prevSpaceSeq;
+        record.firstLine = firstLineTitle(diskContent);
+      }
+      delete record.file.unwritten;
+      delete record.spaceOverride;
+      record.content = diskContent;
+      if (persistRecord) await persist({ ...record });
+      if (!isMyTab(id)) dropBody(record);
+      return record;
+    }
+
+    // Write a new file in `dir`, then link it and remove any old space-managed file.
+    const existingLower = opts.existingLower ?? (await folderLowerNames(dir));
+    const preferredStem =
+      opts.preserveName && oldFile?.spaceManaged ? stemOfSpaceFile(oldFile.name) : undefined;
+    const fileName = pickSpaceFileName({
+      createdAt: record.createdAt,
+      title: record.title,
+      text: decoded ?? record.firstLine ?? "",
+      ext,
+      existingLower,
+      includeSlug: true,
+      preferredStem,
+    });
+    const newHandle = await fileIn(dir, fileName);
+    const written = await writeFile(newHandle, diskContent);
+    const mtime = typeof written?.mtime === "number" ? written.mtime : await lastModified(newHandle);
+
+    await linkFile(record, newHandle);
+    if (record.file) {
+      record.file.mtime = mtime;
+      record.file.spaceManaged = true;
+    }
+    if (oldFile?.spaceManaged && oldHandle && !opts.keepOldFile) {
+      const same = await sameEntry(oldHandle, newHandle);
+      if (!same) {
+        await removeFile(oldHandle).catch((err) => {
+          if (err?.name !== "NotFoundError") {
+            console.log("[vrtti] removing old space file failed:", oldFile.name, err);
+          }
+        });
+      }
+    }
+    if (wantEnc) {
+      if (decoded !== undefined && isMyTab(id)) plain.set(id, decoded);
+      else if (!isMyTab(id)) plain.delete(id);
+      if (record.sync) delete record.sync.spaceSeq;
+    } else {
+      delete record.enc;
+      plain.delete(id);
+      if (record.sync) record.sync.spaceSeq = prevSpaceSeq;
+      record.firstLine = firstLineTitle(diskContent);
+    }
+    delete record.spaceOverride;
+    if (record.langSource !== "user") {
+      record.lang = detectFromName(fileName);
+      record.langSource = "auto";
+    }
+    record.content = diskContent;
+    if (persistRecord) await persist({ ...record });
+    if (!isMyTab(id)) dropBody(record);
+    return record;
+  }
+
+  /** Whether any live non-overridden note in `space` is PIN-locked. @param {string} space */
+  function hasPinInSpace(space) {
+    for (const record of buffers.values()) {
+      if (
+        isDocument(record) &&
+        record.sync &&
+        !record.trashedAt &&
+        !record.sync.tombstone &&
+        spaceOf(record) === space &&
+        !record.spaceOverride &&
+        record.pin
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Bulk-convert every non-overridden note in `space` after a storage mode or
+   * folder path change. Flushes sibling windows first so no debounced edits are
+   * missed, and skips unreadable courier notes cleanly.
+   * @param {string} space
+   * @param {{
+   *   prev: { mode: string, handleId?: string },
+   *   next: { mode: string, handleId?: string },
+   *   moveFiles?: boolean,
+   *   preserveNames?: boolean,
+   * }} opts
+   */
+  async function convertSpaceStorage(space, { prev, next, moveFiles = true, preserveNames = false }) {
+    await flushAllWindows();
+    // Refresh spaceDirs cache in case a new folder handle was just written.
+    if (next.handleId) spaceDirs.delete(next.handleId);
+    const sameFolderSwitch = Boolean(
+      prev.handleId && next.handleId && prev.handleId === next.handleId && prev.mode !== next.mode
+    );
+    /** @type {Set<string> | undefined} */
+    let existingLower;
+    if (next.mode !== "app") {
+      const dir = await spaceDirHandle(space);
+      if (!dir || !(await isDirectoryReachable(dir))) {
+        throw new UnavailableError("missing", "space folder is not reachable");
+      }
+      existingLower = await folderLowerNames(dir);
+    }
+
+    let converted = 0;
+    let skipped = 0;
+    for (const record of [...buffers.values()]) {
+      if (
+        !isDocument(record) ||
+        !record.sync ||
+        record.trashedAt ||
+        record.sync.tombstone ||
+        spaceOf(record) !== space
+      ) {
+        continue;
+      }
+      if (record.spaceOverride) continue;
+      // Untouched empty rev-0 notes stay in memory with no disk file; adjust
+      // their in-memory encryption form to match the target mode.
+      if (!record.file && record.sync.rev === 0 && isEmpty(record)) {
+        if (next.mode === "folder-plain") {
+          delete record.enc;
+          plain.delete(record.id);
+          record.content = "";
+          record.firstLine = "";
+          await persist({ ...record });
+        } else if (!record.enc && keyring.isUnlocked) {
+          await sealForSpace(record, space).catch(() => {});
+          if (record.sync) record.sync.dirty = false;
+          await persist({ ...record });
+        }
+        continue;
+      }
+      try {
+        await placeInSpace(record, {
+          space,
+          existingLower,
+          keepOldFile: !moveFiles,
+          sameFolderSwitch,
+          preserveName: preserveNames,
+        });
+        converted++;
+      } catch (err) {
+        skipped++;
+        console.log("[vrtti] space storage conversion skipped note:", record.id, err);
+      }
+    }
+    emit("change");
+    return { converted, skipped };
+  }
+
+  /**
+   * Reset a note's per-note override so it follows its space's current storage
+   * place and disk form.
+   * @param {string} id
+   */
+  async function followSpace(id) {
+    const record = buffers.get(id);
+    if (!record || !record.sync || isSystemRecord(record) || record.trashedAt) return false;
+    const pending = saveTimers.has(id);
+    dropTimers(id);
+    if (pending) await persistNow(id);
+    const space = spaceOf(record);
+    const cfg = storageOf(space);
+    if (record.file?.spaceManaged && cfg.mode === "folder-plain" && record.enc) {
+      await decrypt(id);
+      return true;
+    }
+    if (record.file?.spaceManaged && cfg.mode === "folder-enc" && !record.enc) {
+      await encrypt(id, "space");
+      return true;
+    }
+    // Custom files stay on disk when Follow space moves the note back to the
+    // app or into the space folder; space-managed files are cleaned up.
+    await placeInSpace(record, {
+      space,
+      keepOldFile: Boolean(record.file && !record.file.spaceManaged),
+    });
+    if (!isMyTab(id)) dropBody(record);
+    emit("change");
+    return true;
+  }
+
+  /**
    * The one write stage (architecture.md §1, §23): encode, write the body to
    * where it lives, put the index row. For a file-backed record the body is
    * the file, and the row goes without `content` (persist strips it). Returns
@@ -1250,27 +1923,60 @@ export function createDocStore({
    * @param {string} id
    */
   async function writeStage(id) {
-    const record = buffers.get(id);
-    if (!record) return false;
-    materialize(id);
-    // A file body this window never read has nothing to write. Only a
-    // Ctrl+S on a "File not available" placeholder gets here.
-    if (record.file && typeof record.content !== "string") return false;
-    if (!(await encodeForRecord(record))) {
-      // Say so, or the indicator hangs at "…": nothing more happens for
-      // this buffer until the keyring is unlocked again.
-      if (id === activeId && !saveTimers.has(id)) emit("save", { status: "locked" });
-      return false;
-    }
-    // writeBody reports its own status: the file write is the one that
-    // matters for a file-backed doc, and a failure must not read "saved".
-    const written = record.file ? await writeBody(record) : true;
-    await persist({ ...record });
-    // Only claim "saved" if no newer keystroke started another debounce.
-    if (!record.file && id === activeId && !saveTimers.has(id)) {
-      emit("save", { status: "saved" });
-    }
-    return written;
+    return runFileOp(id, async () => {
+      const record = buffers.get(id);
+      if (!record) return false;
+      materialize(id);
+      // Unwritten note in a folder-backed space: create its disk file on the
+      // first non-empty edit (never on an untouched empty note).
+      if (needsSpaceFolderCreation(record)) {
+        if (isEmpty(record)) {
+          if (id === activeId && !saveTimers.has(id)) emit("save", { status: "saved" });
+          return true;
+        }
+        try {
+          return await createSpaceFolderFile(record, {
+            includeSlug: line1Exited.has(id) || Boolean(record.title),
+          });
+        } catch (err) {
+          // Unmounted/unreachable space folder: fall back to keeping the edit
+          // encrypted in IndexedDB so nothing is lost while the folder is away.
+          if (err instanceof UnavailableError) {
+            console.log("[vrtti] space folder unreachable on first write; keeping in app:", id, err);
+            if (!record.enc && keyring.isUnlocked) {
+              await sealForSpace(record, spaceOf(record)).catch(() => {});
+            } else if (record.enc) {
+              if (!(await encodeForRecord(record))) {
+                if (id === activeId && !saveTimers.has(id)) emit("save", { status: "locked" });
+                return false;
+              }
+            }
+            await persist({ ...record });
+            if (id === activeId && !saveTimers.has(id)) emit("save", { status: "saved" });
+            return false;
+          }
+          throw err;
+        }
+      }
+      // A file body this window never read has nothing to write. Only a
+      // Ctrl+S on a "File not available" placeholder gets here.
+      if (record.file && typeof record.content !== "string") return false;
+      if (!(await encodeForRecord(record))) {
+        // Say so, or the indicator hangs at "…": nothing more happens for
+        // this buffer until the keyring is unlocked again.
+        if (id === activeId && !saveTimers.has(id)) emit("save", { status: "locked" });
+        return false;
+      }
+      // writeBody reports its own status: the file write is the one that
+      // matters for a file-backed doc, and a failure must not read "saved".
+      const written = record.file ? await writeBody(record) : true;
+      await persist({ ...record });
+      // Only claim "saved" if no newer keystroke started another debounce.
+      if (!record.file && id === activeId && !saveTimers.has(id)) {
+        emit("save", { status: "saved" });
+      }
+      return written;
+    });
   }
 
   /**
@@ -1286,9 +1992,10 @@ export function createDocStore({
     await persistNow(id);
   }
 
-  /** Every save still in its debounce, now: before the app reloads itself for an update. */
+  /** Every save still in its debounce (and any in-flight file op), now. */
   async function flushAll() {
     for (const id of [...saveTimers.keys()]) await saveNow(id);
+    if (fileOps.size > 0) await Promise.all([...fileOps.values()].map((p) => p.catch(() => {})));
   }
 
   /**
@@ -1851,7 +2558,11 @@ export function createDocStore({
     // The title is plaintext metadata on the wire (architecture.md §5), so a
     // rename is a push of its own; nothing else would ever carry it.
     markDirty(record);
-    await persist({ ...record });
+    if (needsSpaceFolderCreation(record) && !isEmpty(record)) {
+      await writeStage(id);
+    } else {
+      await persist({ ...record });
+    }
     emit("change");
     return true;
   }
@@ -1921,6 +2632,8 @@ export function createDocStore({
     if (!(await ensurePermission(handle, "readwrite"))) return false;
 
     await moveFile(record, handle, next);
+    if (record.file) delete record.file.needsFirstLineRename;
+    line1Exited.delete(id);
     await persist({ ...record });
     // A new extension is a new language. "auto", so a syntax the user picked
     // by hand survives the rename.
@@ -1978,7 +2691,7 @@ export function createDocStore({
           ? spaces.defaultSpace()
           : null;
     if (space) {
-      await sealForSpace(record, space).catch((err) => {
+      await initNewSpaceRecord(record, space).catch((err) => {
         console.log("[vrtti] new note stays local:", err);
       });
     }
@@ -2289,12 +3002,13 @@ export function createDocStore({
     if (!keyring.isUnlocked) throw new Error("encrypt: the keyring is locked");
     if (!canEncryptFile(record)) throw new Error("encrypt: this file cannot be renamed");
 
+    const effectivePreset = record.sync ? "space" : preset;
     // The body, not record.content: a doc in Recent holds none (§23).
     const read = await bodyOf(id);
     const text = read.content;
     // encodeFor reads the record's enc: it works on a copy, so a failure
     // leaves the record untouched.
-    const probe = { ...record, enc: codec.newEncMeta(preset) };
+    const probe = { ...record, enc: codec.newEncMeta(effectivePreset) };
     const content = await encodeFor(probe, text);
 
     const handle = handleFor(record);
@@ -2307,11 +3021,12 @@ export function createDocStore({
         throw new Error("encrypt: permission not granted");
       }
       const previous = record.file.name;
-      await moveFile(record, handle, encryptedName(previous));
+      const targetName = /\.age$/i.test(previous) ? previous : encryptedName(previous);
+      if (targetName !== previous) await moveFile(record, handle, targetName);
       try {
         await writeFile(handle, content);
       } catch (err) {
-        await moveFile(record, handle, previous).catch(() => {});
+        if (targetName !== previous) await moveFile(record, handle, previous).catch(() => {});
         // Whatever the file is called now, the record says the same.
         await persist({ ...record });
         throw err;
@@ -2326,10 +3041,22 @@ export function createDocStore({
     // IndexedDB for another 300 ms once the user asked for this.
     record.content = content;
     if (record.sync) {
-      // The server still holds the plaintext history of this doc, and old
-      // plaintext revisions defeat the whole conversion (architecture.md §5).
-      record.sync.purge = true;
-      record.sync.dirty = true;
+      if (record.file) {
+        // Synced disk file: the server already stores only age ciphertext, so
+        // toggling local disk encryption does NOT purge server history or push.
+        delete record.sync.spaceSeq;
+        const cfg = storageOf(spaceOf(record));
+        if (record.file.spaceManaged) {
+          if (cfg.mode === "folder-enc") delete record.spaceOverride;
+          else record.spaceOverride = { ...record.spaceOverride, form: "enc" };
+        } else {
+          record.spaceOverride = { place: "custom-file", form: "enc" };
+        }
+      } else {
+        // Legacy plain in-app note: purge older plaintext revisions on server.
+        record.sync.purge = true;
+        record.sync.dirty = true;
+      }
     }
     await persist({ ...record });
     // A doc encrypted from its Recent row keeps no body in memory (§23).
@@ -2368,10 +3095,13 @@ export function createDocStore({
   async function decrypt(id) {
     const record = buffers.get(id);
     if (!record || !record.enc) return null;
+    // Notes stored in the app always remain encrypted at rest in IndexedDB.
+    if (record.sync && !record.file) return null;
     if (!keyring.isUnlocked) throw new Error("decrypt: the keyring is locked");
     if (!canEncryptFile(record)) throw new Error("decrypt: this file cannot be renamed");
     const read = await bodyOf(id);
     const text = await textOf(id);
+    const prevSpaceSeq = wireSpaceSeq(record);
 
     const handle = handleFor(record);
     if (record.file && handle) {
@@ -2391,10 +3121,25 @@ export function createDocStore({
     }
 
     delete record.enc;
-    delete record.firstLine;
     record.content = text;
     plain.delete(id);
-    if (record.sync) record.sync.dirty = true;
+    if (record.sync) {
+      // Local disk-form change only: wire revisions stay encrypted on the
+      // server, so do not mark dirty; keep `firstLine` and copy `spaceSeq`.
+      record.sync.spaceSeq = prevSpaceSeq;
+      record.firstLine = firstLineTitle(text);
+      if (record.file) {
+        const cfg = storageOf(spaceOf(record));
+        if (record.file.spaceManaged) {
+          if (cfg.mode === "folder-plain") delete record.spaceOverride;
+          else record.spaceOverride = { ...record.spaceOverride, form: "plain" };
+        } else {
+          record.spaceOverride = { place: "custom-file", form: "plain" };
+        }
+      }
+    } else {
+      delete record.firstLine;
+    }
     await persist({ ...record });
     if (!isMyTab(id)) dropBody(record);
     emit("change");
@@ -2525,41 +3270,135 @@ export function createDocStore({
 
   /** @param {BufferRecord} record @returns {string} */
   function suggestedName(record) {
-    if (record.file) return record.file.name;
+    if (record.file && !record.file.spaceManaged) return record.file.name;
     // Characters no common file system accepts; the picker still lets the user
     // rename, this is only the proposal.
     const base = titleOf(record).replace(/[\\/:*?"<>|]+/g, "-").trim();
     const name = (base || "untitled") + ".md";
-    // An encrypted buffer is written as ciphertext, and only an `.age` name
-    // is read back as such (architecture.md §19).
+    if (record.sync) {
+      // Suggest `.md` by default for In the app and plain-folder spaces;
+      // suggest `.md.age` when the space stores encrypted files.
+      const cfg = storageOf(spaceOf(record));
+      const preferEnc = cfg.mode === "folder-enc" || Boolean(record.file?.spaceManaged && record.enc);
+      return preferEnc ? encryptedName(name) : name;
+    }
+    // Local encrypted buffer suggests `.md.age`, plain local suggests `.md`.
     return record.enc ? encryptedName(name) : name;
   }
 
-  /** @param {string} id Write a buffer to a picked file, then keep it linked. */
-  async function saveAs(id) {
+  /**
+   * Write a buffer to a picked custom file, then keep it linked.
+   * For space notes, suggests `.md` (or `.md.age` in encrypted-folder spaces),
+   * encrypts or decrypts based on whether the chosen name ends in `.age`,
+   * removes any old space-managed file, and sets `spaceOverride`.
+   *
+   * @param {string} id
+   * @param {{
+   *   authorizePlain?: () => Promise<boolean>,
+   *   authorizeEnc?: () => Promise<boolean>,
+   * }} [opts]
+   */
+  async function saveAs(id, { authorizePlain, authorizeEnc } = {}) {
     const record = buffers.get(id);
     if (!record) return null;
-    const content = await body(id);
-    const handle = await saveFilePicker(suggestedName(record));
-    await writeFile(handle, content);
-    await linkFile(record, handle);
-    record.content = content;
-    // The user can type any name into the picker. An encrypted buffer under a
-    // plain name would open as a page of armor next time, so the suffix goes
-    // back on where the handle allows it.
-    if (record.enc && record.file && !/\.age$/i.test(handle.name) && canRenameFile(record)) {
-      await moveFile(record, handle, encryptedName(handle.name));
+    const pending = saveTimers.has(id);
+    dropTimers(id);
+    if (pending) await persistNow(id);
+    materialize(id);
+
+    const allowAge = Boolean(keyring.isSetUp || record.sync);
+    const handle = await saveFilePicker(suggestedName(record), { allowAge });
+    const wantEnc = /\.age$/i.test(handle.name);
+
+    if (!wantEnc && (record.enc || record.pin)) {
+      if (authorizePlain && !(await authorizePlain())) return null;
+    } else if (wantEnc && !record.enc) {
+      if (authorizeEnc && !(await authorizeEnc())) return null;
     }
-    // After the rename, so the stamp is the file as it now sits.
-    if (record.file) record.file.mtime = await lastModified(handle);
-    // The body is the file from here on: this row loses its `content` (§23).
+
+    const prevSpaceSeq = wireSpaceSeq(record);
+    const raw = await body(id);
+    /** @type {string} */
+    let diskContent = raw;
+    /** @type {string | undefined} */
+    let plainText;
+    /** @type {import("../storage/idb.js").EncMeta | undefined} */
+    let nextEnc = record.enc;
+
+    if (wantEnc) {
+      if (record.enc && (!record.sync || record.enc.preset === "space") && age.isArmored(raw)) {
+        diskContent = raw;
+        plainText = plain.get(id);
+      } else {
+        plainText = record.enc ? await plainOf(record, raw) : raw;
+        if (plainText === undefined) throw new Error("saveAs: cannot read note to encrypt");
+        if (!keyring.isUnlocked) throw new Error("saveAs: the keyring is locked");
+        const preset = record.sync ? "space" : "this-device";
+        const probe = { ...record, enc: codec.newEncMeta(preset) };
+        diskContent = await encodeFor(probe, plainText);
+        nextEnc = probe.enc;
+      }
+    } else {
+      if (record.enc) {
+        plainText = await plainOf(record, raw);
+        if (plainText === undefined) throw new Error("saveAs: cannot decrypt note");
+        diskContent = plainText;
+      } else {
+        plainText = raw;
+        diskContent = raw;
+      }
+      nextEnc = undefined;
+    }
+
+    const oldFile = record.file;
+    const oldHandle = handleFor(record);
+
+    const written = await writeFile(handle, diskContent);
+    const mtime = typeof written?.mtime === "number" ? written.mtime : await lastModified(handle);
+    await linkFile(record, handle);
+    if (record.file) record.file.mtime = mtime;
+
+    if (wantEnc && nextEnc) {
+      record.enc = nextEnc;
+      if (plainText !== undefined) {
+        record.firstLine = firstLineTitle(plainText);
+        if (isMyTab(id)) plain.set(id, plainText);
+      }
+      if (record.sync) delete record.sync.spaceSeq;
+    } else {
+      delete record.enc;
+      plain.delete(id);
+      if (record.sync) {
+        record.sync.spaceSeq = prevSpaceSeq;
+        record.firstLine = firstLineTitle(diskContent);
+      } else {
+        delete record.firstLine;
+      }
+    }
+
+    if (record.sync) {
+      record.spaceOverride = { place: "custom-file", form: wantEnc ? "enc" : "plain" };
+    }
+
+    // Remove any old space-managed file only when saving to a different file.
+    if (oldFile?.spaceManaged && oldHandle && !(await sameEntry(oldHandle, handle))) {
+      await removeFile(oldHandle).catch((err) => {
+        if (err?.name !== "NotFoundError") {
+          console.log("[vrtti] saveAs: removing old space file failed:", oldFile.name, err);
+        }
+      });
+    }
+
+    record.content = diskContent;
+    if (record.langSource !== "user") {
+      record.lang = detectFromName(handle.name);
+      record.langSource = "auto";
+    }
     await persist({ ...record });
-    // The buffer now has a file name, and a file name decides the language.
-    // "auto", so a syntax the user picked by hand survives the save.
-    await setLang(id, detectFromName(handle.name), "auto");
+    if (!isMyTab(id)) dropBody(record);
     if (id === activeId) emit("save", { status: "saved" });
     emit("change");
-    return record;
+    return { record, encrypted: wantEnc };
   }
 
   /**
@@ -2731,10 +3570,34 @@ export function createDocStore({
     } else if (!record.sync) {
       const target = space ?? spaces.defaultSpace();
       if (!target) throw new Error("sync: this device is in no space");
-      // Each synced note is encrypted (§27). A file turns into an `.age`
-      // file first; the command asked the user (§19).
-      if (record.file && !record.enc) await encrypt(id, "this-device");
-      await sealForSpace(record, target);
+      if (record.file) {
+        if (!record.enc) {
+          // Existing plain local file: keep plain UTF-8 on disk and mark as a
+          // custom-file override; pushPayload() encrypts on the fly on push.
+          const text = await body(id);
+          record.sync = { rev: 0, dirty: true, space: target };
+          record.firstLine = firstLineTitle(text);
+          record.spaceOverride = { place: "custom-file", form: "plain" };
+        } else {
+          // Existing encrypted local `.age` file: re-seal for the space and
+          // mark as a custom-file override.
+          await sealForSpace(record, target);
+          record.spaceOverride = { place: "custom-file", form: "enc" };
+        }
+      } else {
+        // Local in-app note: seal for space and move into the space folder if
+        // the destination space uses one.
+        await sealForSpace(record, target);
+        if (storageOf(target).mode !== "app" && !isEmpty(record)) {
+          await placeInSpace(record, {
+            space: target,
+            text: plain.get(id),
+            persistRecord: false,
+          }).catch((err) =>
+            console.log("[vrtti] attachSync space-folder placement deferred:", id, err)
+          );
+        }
+      }
     } else if (record.sync.tombstone) {
       // A detach still waits to be pushed (a build before 2026-11-27 had
       // "Stop syncing"). The last click wins, so the pending detach is
@@ -2955,7 +3818,26 @@ export function createDocStore({
         changed = true;
         continue;
       }
-      if (!record.sealed) continue;
+      if (!record.sealed) {
+        // Materialize any folder-space note that arrived while locked (or while
+        // the space folder was temporarily unmounted) and still lives in IDB.
+        if (
+          !record.file &&
+          !record.spaceOverride &&
+          record.sync &&
+          !isSystemRecord(record) &&
+          !record.trashedAt &&
+          !record.sync.tombstone &&
+          !isEmpty(record) &&
+          storageOf(spaceOf(record)).mode !== "app"
+        ) {
+          await placeInSpace(record, { space: spaceOf(record) }).catch((err) =>
+            console.log("[vrtti] materializing space-folder note on unlock failed:", id, err)
+          );
+          changed = true;
+        }
+        continue;
+      }
       const fields = await unseal(record.sealed);
       if (!fields) continue;
       const metaEnc =
@@ -2964,7 +3846,22 @@ export function createDocStore({
           ? { v: 1, preset: "space", spaceSeq: record.sync.spaceSeq }
           : undefined);
       applyMeta(record, { enc: metaEnc, sealed: record.sealed }, fields);
-      await persist({ ...record });
+      if (
+        !record.file &&
+        !record.spaceOverride &&
+        record.sync &&
+        !isSystemRecord(record) &&
+        !record.trashedAt &&
+        !record.sync.tombstone &&
+        !isEmpty(record) &&
+        storageOf(spaceOf(record)).mode !== "app"
+      ) {
+        await placeInSpace(record, { space: spaceOf(record) }).catch((err) =>
+          console.log("[vrtti] materializing space-folder note on unlock failed:", id, err)
+        );
+      } else {
+        await persist({ ...record });
+      }
       changed = true;
     }
     if (changed) emit("change");
@@ -3802,6 +4699,42 @@ export function createDocStore({
   }
 
   /**
+   * Place a newly created remote record into its space folder right away when
+   * the space is folder-backed and the keyring is unlocked. While locked (or
+   * if the folder is unreachable / courier note is unreadable), keeps the
+   * encrypted note safely in IndexedDB until unlock/retry.
+   * @param {BufferRecord} created
+   * @param {Change} change
+   * @param {Set<string>} [existingLower]
+   * @param {boolean} [persistRecord]
+   */
+  async function placeNewRemoteInSpace(created, change, existingLower, persistRecord = false) {
+    const space = spaceOf(created);
+    const cfg = storageOf(space);
+    if (cfg.mode === "app" || !keyring.isUnlocked) return;
+    let decoded;
+    if (change.meta?.enc) {
+      decoded = await codec.decode(change.content ?? "", change.meta.enc, keyring).catch(() => undefined);
+    } else {
+      decoded = change.content ?? "";
+    }
+    // Plain folder requires decrypted UTF-8; an unreadable courier note stays
+    // encrypted in IndexedDB instead of failing or writing armor to `.md`.
+    if (cfg.mode === "folder-plain" && decoded === undefined) return;
+    try {
+      await placeInSpace(created, {
+        space,
+        text: decoded,
+        wireCiphertext: change.meta?.enc ? (change.content ?? "") : undefined,
+        existingLower,
+        persistRecord,
+      });
+    } catch (err) {
+      console.log("[vrtti] remote space-folder write deferred:", created.id, err);
+    }
+  }
+
+  /**
    * A synced record from a server row this device has no record for: the
    * unknown-id branch of applyRemote. When `ws` is null or omitted ("Keep in
    * drawer" without a live Space Window), stores the full closed note with no
@@ -3828,8 +4761,10 @@ export function createDocStore({
     };
     applyMeta(created, change.meta || {}, await unseal(change.meta?.sealed));
     buffers.set(id, created);
+    await placeNewRemoteInSpace(created, change, undefined, false);
     await persist({ ...created });
     if (ws) await workspaces.addTab(id, ws);
+    if (!isMyTab(id)) dropBody(created);
     emit("change");
     return created;
   }
@@ -3888,6 +4823,11 @@ export function createDocStore({
       for (const prep of preparedWorkspaces) {
         await workspaces.commitPreparedWorkspace(prep);
       }
+      // Drop in-memory bodies for newly pulled closed notes AFTER workspace
+      // tabs commit so open tabs in this window keep their working copy.
+      for (const created of committedBuffers) {
+        if (!isMyTab(created.id)) dropBody(created);
+      }
       emit("change");
     };
 
@@ -3900,6 +4840,23 @@ export function createDocStore({
         spaceWindows.set(space, await liveSpaceWindow(space));
       }
       return spaceWindows.get(space) ?? null;
+    };
+
+    // Cache directory listings once per folder-backed space per batch so
+    // pulling many notes into one space folder does a single listDirectory.
+    /** @type {Map<string, Set<string> | null>} */
+    const folderLowerSets = new Map();
+    /** @param {string} space */
+    const cachedLowerSet = async (space) => {
+      if (!folderLowerSets.has(space)) {
+        const dir = await spaceDirHandle(space);
+        if (dir && (await isDirectoryReachable(dir))) {
+          folderLowerSets.set(space, await folderLowerNames(dir).catch(() => null));
+        } else {
+          folderLowerSets.set(space, null);
+        }
+      }
+      return folderLowerSets.get(space) ?? undefined;
     };
 
     for (const change of changes) {
@@ -3944,6 +4901,10 @@ export function createDocStore({
             sync: { rev: change.rev, dirty: false, space: change.space ?? DEFAULT_SPACE },
           };
           applyMeta(created, change.meta || {}, await unseal(change.meta?.sealed));
+          if (storageOf(space).mode !== "app" && keyring.isUnlocked) {
+            const lowerSet = await cachedLowerSet(space);
+            if (lowerSet) await placeNewRemoteInSpace(created, change, lowerSet, false);
+          }
           stagedBuffers.set(id, created);
           if (targetWs) {
             let wsTabs = stagedTabsByWs.get(targetWs);
@@ -4001,6 +4962,13 @@ export function createDocStore({
       // The keyring's space is received by every device, always.
       if (!record.sync || isSystemRecord(record) || spaceOf(record) !== space) continue;
       await trashNote(record.id);
+    }
+    const prevStorage = storageOf(space);
+    await spaces.clearSpaceStorage?.(space);
+    if (prevStorage.handleId) {
+      spaceDirs.delete(prevStorage.handleId);
+      await deleteHandle(prevStorage.handleId);
+      post("file-handle", { kind: "delete", id: prevStorage.handleId });
     }
     emit("change");
     if (owner) {
@@ -4173,27 +5141,31 @@ export function createDocStore({
     const record = buffers.get(id);
     if (!record || !record.sync || record.sync.tombstone || record.sync.space === space) return false;
     if (spaces.modeOf(space) === undefined) return false;
+    const pending = saveTimers.has(id);
+    dropTimers(id);
+    if (pending) await persistNow(id);
+    materialize(id);
     const text = record.enc ? await plainOf(record, await body(id)) : await body(id);
     if (text === undefined) throw new Error("move: this note cannot be read here");
-    // As in sealForSpace: `text` is the newest typed text, and a save timer
-    // firing during the encode below would encode for the space half-set.
-    dropTimers(id);
-    const before = record.sync.space;
+    const beforeSpace = record.sync.space;
+    const beforeOverride = record.spaceOverride;
     record.sync.space = space;
-    if (!record.enc) record.enc = codec.newEncMeta("space");
+    record.sync.dirty = true;
+    delete record.sync.rewrap;
+    delete record.spaceOverride;
     try {
-      record.content = await encodeFor(record, text);
+      await placeInSpace(record, {
+        space,
+        text,
+        forcePlaintextDirty: true,
+        keepOldFile: Boolean(record.file && !record.file.spaceManaged),
+      });
     } catch (err) {
-      record.sync.space = before;
-      // The typed text still waits for its save.
+      record.sync.space = beforeSpace;
+      if (beforeOverride) record.spaceOverride = beforeOverride;
       persistSoon(id);
       throw err;
     }
-    plain.set(id, text);
-    record.sync.dirty = true;
-    delete record.sync.rewrap;
-    if (record.file) await writeFileNow(record);
-    await persist({ ...record });
     if (!isMyTab(id)) dropBody(record);
     emit("change");
     return true;
@@ -4537,14 +5509,35 @@ export function createDocStore({
   async function unlinkFile(id) {
     const record = buffers.get(id);
     if (!record || !record.file) return null;
-    const text = await body(id);
-    const { handleId, name } = record.file;
+    const pending = saveTimers.has(id);
+    dropTimers(id);
+    if (pending) await persistNow(id);
+    materialize(id);
+    const raw = await body(id);
+    const { handleId, name, spaceManaged } = record.file;
+
+    // Notes stored in the app always remain encrypted at rest in IndexedDB:
+    // encrypt a plain synced file before dropping its file link.
+    if (record.sync && !record.enc) {
+      if (!keyring.isUnlocked) throw new Error("unlink: the keyring is locked");
+      const probe = { ...record, enc: codec.newEncMeta("space") };
+      const ciphertext = await encodeFor(probe, raw);
+      record.enc = probe.enc;
+      record.firstLine = probe.firstLine;
+      record.content = ciphertext;
+      if (isMyTab(id)) plain.set(id, raw);
+      delete record.sync.spaceSeq;
+    } else {
+      record.content = raw;
+    }
+
     handles.delete(handleId);
     needsPermission.delete(handleId);
     await deleteHandle(handleId);
     post("file-handle", { kind: "delete", id: handleId });
-    // The row keeps the file's name as its label; the user can rename it.
-    if (!record.title) {
+    // Keep a custom file's name as its label; never copy a timestamped
+    // spaceManaged filename into `record.title`.
+    if (!record.title && !spaceManaged) {
       record.title = decryptedName(name);
       // The title is metadata that syncs (§5); a scratch doc has no file
       // name to show on the other devices.
@@ -4552,9 +5545,16 @@ export function createDocStore({
     }
     record.kind = "scratch";
     delete record.file;
-    record.content = text;
+    if (record.sync) {
+      if (storageOf(spaceOf(record)).mode !== "app") {
+        record.spaceOverride = { place: "app" };
+      } else {
+        delete record.spaceOverride;
+      }
+    }
     diskFailed.delete(id);
     await persist({ ...record });
+    if (!isMyTab(id)) plain.delete(id);
     emit("change");
     return record;
   }
@@ -4701,6 +5701,17 @@ export function createDocStore({
     const pending = saveTimers.has(id);
     dropTimers(id);
     if (pending) await persistNow(id);
+    // Run any pending one-time first-line rename (persisting and broadcasting
+    // "file-handle") BEFORE removing the tab so sibling windows and the closed
+    // file poll never stat the old timestamp-only path.
+    await runFileOp(id, async () => {
+      if (record.file?.spaceManaged && record.file.needsFirstLineRename) {
+        await maybeRenameFromFirstLine(id).catch((err) =>
+          console.log("[vrtti] close first-line rename skipped:", id, err)
+        );
+      }
+    });
+    line1Exited.delete(id);
     // In Recent, a file-backed record has no body in memory (§23).
     dropBody(record);
     const empty = isEmpty(record);
@@ -4973,7 +5984,7 @@ export function createDocStore({
       if (claimedSpaceOnBoot) initialSpaceBlankId = first.id;
       const wsSpace = workspaces.current().space;
       if (wsSpace && spaces.modeOf(wsSpace) !== undefined && keyring.isUnlocked) {
-        await sealForSpace(first, wsSpace).catch((err) => {
+        await initNewSpaceRecord(first, wsSpace).catch((err) => {
           console.log("[vrtti] space window initial note stays local:", err);
         });
       }
@@ -5108,11 +6119,17 @@ export function createDocStore({
     saveAs,
     saveNow,
     flushAll,
+    flushAllWindows,
     replaceFromDisk,
     checkExternalChanges,
     needsReconnect,
     reconnect,
     unlinkFile,
+    hasSpaceOverride,
+    notifyLine1Exit,
+    followSpace,
+    convertSpaceStorage,
+    hasPinInSpace,
     // For the sync leader, before each push round (§23).
     stampRecentFiles,
     UnavailableError,
