@@ -6251,7 +6251,15 @@ export function createDocStore({
         // deletion inside a reachable space folder.
         if (record.id === activeId) {
           try {
-            await bodyOf(record.id);
+            // Capture mtime before bodyOf() updates it via takeDisk(), so an
+            // external edit while unread still marks the synced note dirty.
+            const prevMtime = record.file.mtime;
+            const read = await bodyOf(record.id);
+            if (record.sync && prevMtime !== undefined && read.mtime !== prevMtime) {
+              markDirty(record);
+              await persist({ ...record });
+              emit("change");
+            }
             emit("available", { id: record.id });
           } catch (err) {
             if (isNotFoundErr(err) && record.file.spaceManaged && !record.file.unwritten) {
