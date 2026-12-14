@@ -1440,6 +1440,16 @@ async function start() {
       // A bare id goes to the New notes space; with Local only, the user picks.
       const into = space ?? sync.defaultSpace() ?? (await pickSpace("Sync to which space?"));
       if (!into) return false;
+      const existing = store.get(target);
+      if (
+        existing &&
+        !existing.file &&
+        existing.pin &&
+        sync.storageOf(into).mode === "folder-plain" &&
+        !(await pin.allow("Storing a locked note in a plain folder needs the PIN"))
+      ) {
+        return false;
+      }
       if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
       try {
         await store.attachSync(target, into);
@@ -1488,6 +1498,14 @@ async function start() {
     id: "doc.move",
     title: "Move to a space",
     run: async ({ id, space }) => {
+      const record = id ? store.get(id) : undefined;
+      if (
+        record?.pin &&
+        sync.storageOf(space).mode === "folder-plain" &&
+        !(await pin.allow("Moving a locked note to a plain folder needs the PIN"))
+      ) {
+        return false;
+      }
       if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
       try {
         const ok = await store.move(id, space);
@@ -1602,6 +1620,13 @@ async function start() {
       if (!sync.isConfigured) return false;
       const space = sync.defaultSpace() ?? (await pickSpace("Sync every open note to"));
       if (!space) return false;
+      if (
+        sync.storageOf(space).mode === "folder-plain" &&
+        store.openBuffers().some((r) => !r.sync && !r.file && r.pin) &&
+        !(await pin.allow("Storing locked notes in a plain folder needs the PIN"))
+      ) {
+        return false;
+      }
       for (const record of store.openBuffers()) {
         if (!record.sync && !record.file) await store.attachSync(record.id, space).catch(() => {});
       }

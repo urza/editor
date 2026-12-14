@@ -1806,6 +1806,11 @@ export function createDocStore({
       delete record.sync.rewrap;
     }
     await persist({ ...record });
+    if (!slugReady && line1Exited.has(id)) {
+      await maybeRenameFromFirstLine(id).catch((err) =>
+        console.log("[vrtti] deferred first-line rename skipped:", id, err)
+      );
+    }
     if (id === activeId && !saveTimers.has(id)) emit("save", { status: "saved" });
     emit("change");
     return true;
@@ -3428,7 +3433,8 @@ export function createDocStore({
     if (!keyring.isUnlocked) throw new Error("decrypt: the keyring is locked");
     if (!canEncryptFile(record)) throw new Error("decrypt: this file cannot be renamed");
     const read = await bodyOf(id);
-    const text = await textOf(id);
+    const text = await plainOf(record, read.content);
+    if (text === undefined) throw new codec.LockedError("decrypt: cannot read note");
     const prevSpaceSeq = wireSpaceSeq(record);
 
     const handle = handleFor(record);
@@ -3746,6 +3752,13 @@ export function createDocStore({
     takeDisk(record, disk ?? (await readBody(record)));
     record.updatedAt = Date.now();
     if (edit) markDirty(record);
+    // If an external tool wrote plain UTF-8 into a synced `.md.age` file,
+    // re-encrypt it back to disk immediately while unlocked (never detaching).
+    if (!record.enc && record.sync && wantsEncryptedDisk(record) && keyring.isUnlocked) {
+      await sealForSpace(record, spaceOf(record)).catch((err) =>
+        console.log("[vrtti] re-encrypting .age file after external edit deferred:", id, err)
+      );
+    }
     await persist({ ...record });
     await announceReplace(record);
     emit("change");
@@ -3934,6 +3947,7 @@ export function createDocStore({
       record.sync.dirty = true;
     }
     await persist({ ...record });
+    if (!isMyTab(id)) dropBody(record);
     emit("change");
     return record;
   }
@@ -5937,11 +5951,16 @@ export function createDocStore({
               await handleExternalSpaceFileDelete(record.id);
             }
           }
-        } else if (record.file.spaceManaged && !record.file.unwritten) {
+        } else if ((record.file.spaceManaged || record.sync) && !record.file.unwritten) {
           try {
-            await lastModified(handle);
+            const stat = await lastModified(handle);
+            if (record.sync && stat !== record.file.mtime) {
+              if (record.file.mtime !== undefined) markDirty(record);
+              record.file.mtime = stat;
+              await persist({ ...record });
+            }
           } catch (err) {
-            if (isNotFoundErr(err)) {
+            if (isNotFoundErr(err) && record.file.spaceManaged) {
               const deleted = await handleExternalSpaceFileDelete(record.id);
               if (!deleted) await refreshPermissionFlag(record, err);
             }
