@@ -1525,7 +1525,12 @@ export function createDocStore({
    * @param {BufferRecord} record
    */
   function markDirty(record) {
-    if (record.sync) record.sync.dirty = true;
+    if (record.sync) {
+      record.sync.dirty = true;
+      // Every caller here records a real metadata or disk edit, so a pending
+      // member re-encryption is no longer the only unsent change.
+      delete record.sync.rewrap;
+    }
   }
 
   /**
@@ -3320,7 +3325,10 @@ export function createDocStore({
       if (plainSynced) {
         const space = record.sync?.space;
         if (!space || !spaces.recipients(space).length) continue;
-        if (!rekey && !needsReencrypt(wireSpaceSeq(record), spaces.logSeq(space))) continue;
+        if (!needsReencrypt(wireSpaceSeq(record), spaces.logSeq(space))) {
+          if (rekey) rekeyed.push(id);
+          continue;
+        }
         // Plain synced files stay readable UTF-8 on disk; pushPayload() encrypts
         // them on the fly for the current members. Wait for afterPush() before
         // calling keyring.rekeyDone() so old keys stay available if a 409 arrives.

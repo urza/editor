@@ -252,6 +252,8 @@ export function createSyncClient({ store, keyring }) {
   let status = { state: "off" };
   let lastSyncAt = /** @type {number | undefined} */ (undefined);
   let running = false;
+  /** @type {Promise<void> | null} */
+  let activeRun = null;
   let queued = false;
   let started = false;
   /** @type {number | undefined} */
@@ -1237,6 +1239,10 @@ export function createSyncClient({ store, keyring }) {
     // Awaited, so the caller's busy dialog stays until the notes are pushed.
     // Nothing is lost if the app closes earlier: the next round goes on.
     await syncNow();
+    // If a 409 during push() adopted a peer's earlier-spaceSeq rewrap right
+    // after finishSuccessor() removed oldKey, push the final spaceSeq too.
+    await store.reencryptStale();
+    if (pushable().length > 0) await syncNow();
   }
 
   /**
@@ -1543,88 +1549,94 @@ export function createSyncClient({ store, keyring }) {
       setStatus({ state: "off" });
       return;
     }
-    if (running) {
+    if (activeRun) {
+      // Return the in-flight promise so callers that await syncNow() (such as
+      // changePassphraseSwitch) wait until the queued round finishes pushing.
       queued = true;
-      return;
+      return activeRun;
     }
     running = true;
     probeAt = 0;
-    try {
-      do {
+    activeRun = (async () => {
+      try {
+        do {
+          queued = false;
+          setStatus({ state: "syncing", lastSyncAt });
+          const joined = await checkJoinReply();
+          await ensureKeyringSynced();
+          // The directory before the logs: adopt() trusts the known devices,
+          // and a log pulled first would skip a space for one round.
+          await pullIntroductions();
+          await pullLogs();
+          await completeJoins();
+          await finishSuccessor();
+          // This device vouches for the members of its space logs. It also
+          // moves an install from before the directory onto it.
+          await introduce(mySpaces().flatMap((space) => states[space].members));
+          // Last: the joins and the switch above write introductions too.
+          await sendIntroductions();
+          for (const space of receivedSpaces()) await pullSpace(space);
+          // Recent file notes changed on disk become dirty here, so this
+          // round's push carries them (§23). After the pull: a pull writes
+          // files itself and moves their stamps first.
+          await store.stampRecentFiles();
+          // The upgrade and the re-encryption run once the members are known.
+          await store.sealSynced();
+          await store.reencryptStale();
+          // After the directory and the logs above: the readers of the shared
+          // settings are the known devices as of this round.
+          await store.refreshSharedSettings();
+          await push();
+          lastSyncAt = Date.now();
+          setStatus({
+            state: "idle",
+            lastSyncAt,
+            directoryMissing,
+            settingsRefused,
+            message: joined
+              ? invites.some((i) => i.used && !i.joined)
+                ? "a new device waits: unlock this device to let it in"
+                : undefined
+              : keyring.signer
+                ? "waiting for " + (joining?.from || "the device that showed the code")
+                : "unlock this device to end the join",
+          });
+        } while (queued);
+      } catch (err) {
         queued = false;
-        setStatus({ state: "syncing", lastSyncAt });
-        const joined = await checkJoinReply();
-        await ensureKeyringSynced();
-        // The directory before the logs: adopt() trusts the known devices,
-        // and a log pulled first would skip a space for one round.
-        await pullIntroductions();
-        await pullLogs();
-        await completeJoins();
-        await finishSuccessor();
-        // This device vouches for the members of its space logs. It also
-        // moves an install from before the directory onto it.
-        await introduce(mySpaces().flatMap((space) => states[space].members));
-        // Last: the joins and the switch above write introductions too.
-        await sendIntroductions();
-        for (const space of receivedSpaces()) await pullSpace(space);
-        // Recent file notes changed on disk become dirty here, so this
-        // round's push carries them (§23). After the pull: a pull writes
-        // files itself and moves their stamps first.
-        await store.stampRecentFiles();
-        // The upgrade and the re-encryption run once the members are known.
-        await store.sealSynced();
-        await store.reencryptStale();
-        // After the directory and the logs above: the readers of the shared
-        // settings are the known devices as of this round.
-        await store.refreshSharedSettings();
-        await push();
-        lastSyncAt = Date.now();
-        setStatus({
-          state: "idle",
-          lastSyncAt,
-          directoryMissing,
-          settingsRefused,
-          message: joined
-            ? invites.some((i) => i.used && !i.joined)
-              ? "a new device waits: unlock this device to let it in"
-              : undefined
-            : keyring.signer
-              ? "waiting for " + (joining?.from || "the device that showed the code")
-              : "unlock this device to end the join",
-        });
-      } while (queued);
-    } catch (err) {
-      queued = false;
-      // Never throws out of here: a sync runs from a timer and from an event
-      // listener, and an unhandled rejection there is a console error the user
-      // can do nothing about. The status element is the report.
-      const code = err && /** @type {any} */ (err).status;
-      if (code === 401) {
-        setStatus({ state: "error", message: "this device is not registered", lastSyncAt });
-      } else if (!navigator.onLine) {
-        // Nothing is lost: every dirty record stays dirty and the next online
-        // event runs this again.
-        setStatus({ state: "offline", lastSyncAt });
-      } else {
-        // fetch reports a server it could not reach as a TypeError, with a
-        // text that differs per browser; one sentence of ours says it better.
-        // A request that ran into its time limit (request()) is the same
-        // thing for the user.
-        const message =
-          err instanceof TypeError || isNoAnswer(err)
-            ? "no answer from the server"
-            : err instanceof Error
-              ? err.message
-              : String(err);
-        setStatus({ state: "error", message, lastSyncAt });
+        // Never throws out of here: a sync runs from a timer and from an event
+        // listener, and an unhandled rejection there is a console error the user
+        // can do nothing about. The status element is the report.
+        const code = err && /** @type {any} */ (err).status;
+        if (code === 401) {
+          setStatus({ state: "error", message: "this device is not registered", lastSyncAt });
+        } else if (!navigator.onLine) {
+          // Nothing is lost: every dirty record stays dirty and the next online
+          // event runs this again.
+          setStatus({ state: "offline", lastSyncAt });
+        } else {
+          // fetch reports a server it could not reach as a TypeError, with a
+          // text that differs per browser; one sentence of ours says it better.
+          // A request that ran into its time limit (request()) is the same
+          // thing for the user.
+          const message =
+            err instanceof TypeError || isNoAnswer(err)
+              ? "no answer from the server"
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          setStatus({ state: "error", message, lastSyncAt });
+        }
+        console.log("[vrtti] sync failed", err);
+      } finally {
+        running = false;
+        activeRun = null;
+        // A join that waits for its member asks again soon (JOIN_POLL).
+        clearTimeout(joinTimer);
+        if (joining && Date.now() - (joining.at ?? 0) < JOIN_POLL_FOR) joinTimer = setTimeout(() => syncNow(), JOIN_POLL);
       }
-      console.log("[vrtti] sync failed", err);
-    } finally {
-      running = false;
-      // A join that waits for its member asks again soon (JOIN_POLL).
-      clearTimeout(joinTimer);
-      if (joining && Date.now() - (joining.at ?? 0) < JOIN_POLL_FOR) joinTimer = setTimeout(() => syncNow(), JOIN_POLL);
-    }
+    })();
+    return activeRun;
   }
 
   /** @param {Config | null} next */
