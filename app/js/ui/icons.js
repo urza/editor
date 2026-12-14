@@ -33,7 +33,6 @@ const ICONS = {
   // The same two shapes as the hover buttons of a drawer row (ui/sidebar.js).
   trash: "M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.7 8.5h5.6l.7-8.5",
   restore: "M5 5L2 8l3 3M2.5 8h7a3 3 0 0 1 0 6H7",
-  remove: "M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11zM5.5 8h5",
 };
 
 /**

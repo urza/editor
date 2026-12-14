@@ -16,6 +16,7 @@
 import { run } from "../commands/registry.js";
 import { hasDisk } from "../model/capabilities.js";
 import { titleOf } from "../model/docs.js";
+import { isNativeHandle, normalizePathForCompare } from "../storage/native.js";
 import { phoneMode } from "./shell.js";
 
 /**
@@ -33,7 +34,8 @@ import { phoneMode } from "./shell.js";
  * @property {boolean} capped   The cap cut the scan short.
  * @property {number} lastYield Timestamp of last main-thread yield.
  * @property {{text: string, folderId?: string}[]} notes  Per-folder trouble.
- * @property {Set<string>} paths  file.path of every tab searched.
+ * @property {Set<string>} paths      file.path of every tab searched.
+ * @property {Set<string>} fullPaths  Normalized native fullPath of every tab searched.
  */
 
 /**
@@ -344,6 +346,8 @@ export function mountSearch({ store, folders, workspaces, editor }) {
       // that is open is searched once, as the tab (architecture.md §16).
       const label = folder.name + "/" + entry.path;
       if (run.paths.has(label)) continue;
+      const full = isNativeHandle(entry.handle) ? normalizePathForCompare(entry.handle.fullPath) : "";
+      if (full && run.fullPaths.has(full)) continue;
 
       // The listing is a cache: a file deleted or renamed on disk since the
       // sidebar listed it fails here with NotFoundError, and that one file is
@@ -381,6 +385,10 @@ export function mountSearch({ store, folders, workspaces, editor }) {
       // Collected for every tab, hits or not: the folder pass skips a path
       // that is open here even when the tab itself matched nothing.
       if (record.file && record.file.path) run.paths.add(record.file.path);
+      if (record.file && typeof store.fullPath === "function") {
+        const full = normalizePathForCompare(store.fullPath(record) ?? "");
+        if (full) run.fullPaths.add(full);
+      }
 
       // §5: search only sees currently unlocked documents. Nothing here may
       // prompt, so a locked store simply skips them and says how many.
@@ -472,6 +480,7 @@ export function mountSearch({ store, folders, workspaces, editor }) {
       lastYield: performance.now(),
       notes: [],
       paths: new Set(),
+      fullPaths: new Set(),
     };
 
     handles.clear();

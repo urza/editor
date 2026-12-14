@@ -1,0 +1,17 @@
+Change: Space-folder files follow remote cross-space moves, form overrides across folder changes, and file rename encryption guards.
+Preconditions: Two paired desktop devices A and B sharing spaces `personal` (Folder, plain files), `work` (Folder, encrypted files), and `archive` (In the app).
+User Flow:
+1. Create a note in `personal` on Desktop A, sync both devices, then click `Move to work` on Desktop A and sync both devices.
+2. On Desktop A, click `Decrypt` on a `work` note so it becomes a plain `.md` override in `work`'s folder, click `change folder` to move `work` to a new folder, delete the old folder on disk, and focus Desktop A.
+3. Switch `work` storage mode to `In the app` in Settings.
+4. Restore or encrypt a file in `work`, click `Rename file...`, and submit a filename without `.age` on an encrypted file (and submit a filename ending in `.age` on a plain `.md` file).
+5. Open a local file, close it into `Recent`, delete the file externally on disk, and click `Move to trash` on its `Recent` row.
+Expected Result:
+- Step 1 removes the old `.md` file from `personal` on both Desktop A and Desktop B and writes the `.md.age` file into `work`'s folder on both devices (and removes the folder file when moved to `archive`).
+- Step 2 moves the plain `.md` override to the new folder, preserves its plain form override, and does not auto-trash the note when the old folder is deleted.
+- Step 3 removes the overridden file from the space folder and keeps the note encrypted in the app.
+- Step 4 keeps `.age` on the renamed encrypted file and refuses adding `.age` to a plain file with a notice to use `Encrypt`.
+- Step 5 removes the missing local file row cleanly without error.
+Edge Cases:
+- Restoring a PIN-locked note with a plain form override into an encrypted-folder space prompts for the device PIN before writing plain text to disk.
+- Typing in a new space-folder note after pressing Enter on a blank first line does not freeze a partial slug before leaving a non-empty first line, and sidebar Search does not duplicate hits for open space-folder tabs inside an ancestor `Open folder` tree.

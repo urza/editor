@@ -75,7 +75,7 @@ function childPath(path, name) {
  * equal. Case-insensitive on Windows paths.
  * @param {string} raw
  */
-function normalizePathForCompare(raw) {
+export function normalizePathForCompare(raw) {
   if (typeof raw !== "string" || !raw) return "";
   const isWindows = raw.includes("\\") || /^[a-zA-Z]:/.test(raw);
   let p = raw.replace(/^\\\\\?\\/, "").replace(/\\/g, "/");

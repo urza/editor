@@ -377,7 +377,7 @@ Companion test specification for `docs/space-folders-desired-changes.md`. Each s
 ### Pass criteria
 - In steps 1-3 (accessible `dirWork`), external deletion of Note 1's and Note 2's files moves both Note 1 and Note 2 into 30-day `Trash` on Desktop A and pushes `kind: "deleted"`, moving both notes into 30-day `Trash` on Web B with their full text preserved.
 - In steps 4-6 (unreachable `dirWork`), **zero** notes move to `Trash`, **zero** `deleted` tombstones are pushed, Web B keeps Note 3 live in `work`, and Desktop A retains `\nTyped while folder unmounted` in the app while waiting for `dirWork` to return.
-- In step 7, any conflict copy created while `dirWork` is unreachable forks as a local in-app conflict note (encrypted in IndexedDB, with no conflict file written into the space folder).
+- In step 7, any conflict copy created while `dirWork` is unreachable forks as a local in-app conflict note (stored in IndexedDB with no space sync and no conflict file written into the space folder).
 
 ### Fail criteria
 - **Fail** if external deletion of a single file inside a reachable space folder only marks the row unavailable instead of trashing it across the space, loses closed Note 2's body, or fails to move Web B's copy to `Trash`.

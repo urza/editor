@@ -1,6 +1,6 @@
 // @ts-check
 // Pure note-lifecycle helpers (architecture.md §28): space badge initials,
-// 30-day Recent expiry check, PIN-safe stub titles, and retention constants.
+// 30-day Recent expiry check, and retention constants.
 // Kept dependency-free so plain Node unit tests run them directly.
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -62,21 +62,6 @@ export function isRecentExpired(record, now = Date.now()) {
   if (record.file?.unwritten) return false;
   if (typeof record.closedAt !== "number" || !Number.isFinite(record.closedAt)) return false;
   return record.closedAt < now - RECENT_KEEP;
-}
-
-/**
- * Title stored on a RemoteStub. A PIN-locked note keeps only its explicit user
- * title and never its first line, so locking the PIN again cannot leak text
- * through a stub created while unlocked (architecture.md §28).
- *
- * @param {{ title?: string, line?: string, pin?: boolean }} [fields]
- * @returns {string}
- */
-export function stubTitle(fields = {}) {
-  const explicit = typeof fields.title === "string" ? fields.title : "";
-  if (fields.pin) return explicit;
-  const first = typeof fields.line === "string" ? fields.line : "";
-  return explicit || first;
 }
 
 /**

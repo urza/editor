@@ -689,7 +689,7 @@ export async function runB7({ runs = 5, chromePath, onChromeVersion }) {
           idbTransactions: window.__idbTxCount,
           changeEvents,
           pulledBuffers: window.vrtti.buffers.size,
-          pulledStubs: window.vrtti.remotes().length,
+          pulledStubs: window.vrtti.store.closedSpaceBuffers("infra").length,
         };
       })()`,
         300000
@@ -707,7 +707,7 @@ export async function runB7({ runs = 5, chromePath, onChromeVersion }) {
       titlesRuns.push(
         await runPullOnce(
           { personal: 999999999, infra: 0, keyring: 999999999 },
-          "window.vrtti.remotes().length >= 2000"
+          'window.vrtti.store.closedSpaceBuffers("infra").length >= 2000'
         )
       );
     }

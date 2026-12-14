@@ -415,6 +415,10 @@ async function start() {
       const mode =
         renameTarget ?? (record.kind === "file" && !record.file?.spaceManaged ? "file" : "title");
       if (mode === "title") return store.setTitle(target, name);
+      if (!record.enc && /\.age$/i.test(name.trim())) {
+        statusbar.notice("use Encrypt to turn a file into .age");
+        return false;
+      }
       try {
         if (!(await store.renameFile(target, name))) return false;
       } catch (err) {
@@ -1532,7 +1536,7 @@ async function start() {
       try {
         const ok = await store.trashBuffer(target);
         if (!ok) return false;
-        statusbar.notice("moved to trash");
+        statusbar.notice(store.get(target) ? "moved to trash" : "removed missing file");
         return true;
       } catch (err) {
         console.log("[vrtti] move to trash failed", err);
@@ -1555,10 +1559,20 @@ async function start() {
       const record = store.get(id);
       if (!record || !record.trashedAt) return false;
       const targetSpace = toSpace ? (record.originSpace ?? record.sync?.space) : undefined;
+      const spaceMode = targetSpace ? sync.storageOf(targetSpace).mode : undefined;
+      const effectiveSpaceForm = targetSpace
+        ? record.spaceOverride?.place === "app" || spaceMode === "app"
+          ? "enc"
+          : record.spaceOverride?.place === "custom-file"
+            ? (record.trashedFile?.form ?? "enc")
+            : (record.spaceOverride?.form ?? (spaceMode === "folder-plain" ? "plain" : "enc"))
+        : undefined;
       const writesPlainDisk = Boolean(
-        (targetSpace && sync.storageOf(targetSpace).mode === "folder-plain") ||
-          (!record.originSpace && record.trashedFile?.kind === "custom" && record.trashedFile.form === "plain") ||
-          (targetSpace && record.spaceOverride?.place === "custom-file" && record.trashedFile?.form === "plain")
+        effectiveSpaceForm === "plain" ||
+          (!toSpace &&
+            !record.originSpace &&
+            record.trashedFile?.kind === "custom" &&
+            record.trashedFile.form === "plain")
       );
       if (
         writesPlainDisk &&
@@ -1736,6 +1750,12 @@ async function start() {
       const prev = sync.storageOf(space);
       if (prev.mode === "app" || !prev.handleId) return false;
       if (!keyring.isUnlocked && !(await run("crypto.unlock"))) return false;
+      if (
+        store.hasPinInSpace(space, { plainOnly: true }) &&
+        !(await pin.allow("Storing locked notes as plain files needs the PIN"))
+      ) {
+        return false;
+      }
       let newDir;
       try {
         newDir = await openDirectoryPicker();
@@ -1782,7 +1802,7 @@ async function start() {
       const busy = showBusy("Updating “" + space + "” folder…");
       try {
         await sync.setSpaceStorage(space, next);
-        await store.convertSpaceStorage(space, {
+        const result = await store.convertSpaceStorage(space, {
           prev,
           next,
           moveFiles: action === "move",
@@ -1790,6 +1810,13 @@ async function start() {
         });
         await deleteHandle(prev.handleId);
         post("file-handle", { kind: "delete", id: prev.handleId });
+        if (result.skipped > 0) {
+          statusbar.notice(
+            result.skipped === 1
+              ? "folder updated; 1 unreadable note skipped"
+              : "folder updated; " + result.skipped + " unreadable notes skipped"
+          );
+        }
         return true;
       } catch (err) {
         console.log("[vrtti] change space folder failed", err);
@@ -2051,6 +2078,7 @@ async function start() {
           // A file that cannot be read has no text to keep: refuse, and the
           // record stays linked with its marker.
           console.log("[vrtti] unlink refused", err);
+          statusbar.notice("cannot read file on disk");
           return false;
         }
       },
