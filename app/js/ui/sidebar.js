@@ -660,44 +660,22 @@ export function mountSidebar(store, folders, sync, workspaces) {
         : { label: "Reopen", icon: "open", act: () => open(() => run("buffer.reopen", record.id)) }
     );
 
-    // Explicit delete / remove action (§28). Files on disk are never deleted;
-    // when `file.unwritten` is true, IndexedDB holds the only copy of unsaved
-    // text, so removal stays disabled until reconnected or unlinked.
-    if (record.kind === "file" && record.file) {
-      items.push(
-        record.file.unwritten
-          ? {
-              label: "Remove from list",
-              icon: "remove",
-              danger: true,
-              disabled: true,
-              // Shorter than the status notice of the same refusal: a menu
-              // hint has one line (.menu-hint in app.css).
-              hint: "Text not on disk. Reconnect or unlink.",
-            }
-          : {
-              label: "Remove from list",
-              icon: "remove",
-              danger: true,
-              hint: "File stays on disk",
-              act: () => run("doc.trash", record.id),
-            }
-      );
-    } else {
-      items.push({
-        label: "Move to trash",
-        icon: "trash",
-        danger: true,
-        // "for everyone", not "on this device": the deleted mark moves the
-        // note to the Trash of every device in the space, and each keeps it
-        // 30 days (§28). The old "Deletes in … on this device" read as if the
-        // other devices lost the note for good.
-        hint: record.sync?.space
-          ? "Trashed for everyone in " + record.sync.space + " · 30 days"
+    // Unified Move to trash across all four note states: local in app, local
+    // file, space in app, and space file.
+    items.push({
+      label: "Move to trash",
+      icon: "trash",
+      danger: true,
+      // "for everyone", not "on this device": the deleted mark moves the
+      // note to the Trash of every device in the space, and each keeps it
+      // 30 days (§28).
+      hint: record.sync?.space
+        ? "Trashed for everyone in " + record.sync.space + " · 30 days"
+        : record.file
+          ? "Deletes file on disk · keeps in Trash 30 days"
           : "Keeps in Trash for 30 days",
-        act: () => run("doc.trash", record.id),
-      });
-    }
+      act: () => run("doc.trash", record.id),
+    });
     return items;
   }
 
@@ -1012,12 +990,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
         trashBtn.className = "buffer-trash";
         trashBtn.type = "button";
         trashBtn.appendChild(makeTrashIcon());
-        trashBtn.title =
-          record.kind === "file"
-            ? record.file?.unwritten
-              ? "Unsaved text is not on disk; reconnect or Unlink file first"
-              : "Remove from list (file stays on disk)"
-            : "Move to trash (Alt+W)";
+        trashBtn.title = "Move to trash (Alt+W)";
         trashBtn.addEventListener("click", (event) => {
           event.stopPropagation();
           run("doc.trash", record.id);
@@ -1028,10 +1001,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
         close.className = "buffer-close";
         close.type = "button";
         close.textContent = "×";
-        close.title =
-          record.kind === "file"
-            ? "Close (Alt+W · Shift+click to remove from list)"
-            : "Close (Alt+W · Shift+click to move to trash)";
+        close.title = "Close (Alt+W · Shift+click to move to trash)";
         close.addEventListener("click", (event) => {
           event.stopPropagation();
           run(event.shiftKey ? "doc.trash" : "buffer.close", record.id);
@@ -1045,12 +1015,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
       trashBtn.className = "buffer-trash";
       trashBtn.type = "button";
       trashBtn.appendChild(makeTrashIcon());
-      trashBtn.title =
-        record.kind === "file"
-          ? record.file?.unwritten
-            ? "Unsaved text is not on disk; reconnect or Unlink file first"
-            : "Remove from list (file stays on disk)"
-          : "Move to trash";
+      trashBtn.title = "Move to trash";
       trashBtn.addEventListener("click", (event) => {
         event.stopPropagation();
         run("doc.trash", record.id);

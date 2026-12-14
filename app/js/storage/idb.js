@@ -78,7 +78,7 @@
  *                           trash set `tombstone = "deleted"`, so an offline
  *                           Restore to space keeps unsent edits (§28).
  * @property {true} [forget]  Remove the record once a pending `detached`
- *                           tombstone lands (Remove from list on a synced file).
+ *                           tombstone lands (legacy pending detach).
  * @property {number} [spaceSeq]  For plain synced disk files (no `enc`), the
  *                           space-log position of the last wire revision.
  */

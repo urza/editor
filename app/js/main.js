@@ -1500,7 +1500,7 @@ async function start() {
       }
     },
   });
-  // Explicit Trash, Restore, Delete permanently, and unopened stub trash (§28).
+  // Explicit Trash, Restore, and Delete permanently (§28).
   register({
     id: "doc.trash",
     title: "Move note to trash",
@@ -1508,18 +1508,23 @@ async function start() {
       const target = id ?? store.activeId;
       const record = target ? store.get(target) : undefined;
       if (!record || !target) return false;
-      if (record.kind === "file" && record.file?.unwritten) {
-        statusbar.notice("Unsaved text is not on disk; reconnect or Unlink file first");
-        return false;
-      }
       if (store.isPinLocked(target) && !(await pin.allow("Moving a locked note needs the PIN"))) {
         return false;
       }
-      const isFile = record.kind === "file";
-      const ok = await store.trashBuffer(target);
-      if (!ok) return false;
-      statusbar.notice(isFile ? "removed from list" : "moved to trash");
-      return true;
+      try {
+        const ok = await store.trashBuffer(target);
+        if (!ok) return false;
+        statusbar.notice("moved to trash");
+        return true;
+      } catch (err) {
+        console.log("[vrtti] move to trash failed", err);
+        statusbar.notice(
+          record.file
+            ? "Cannot delete file on disk; reconnect or Unlink file"
+            : "move to trash failed"
+        );
+        return false;
+      }
     },
   });
   register({
@@ -1531,10 +1536,26 @@ async function start() {
       if (!id) return false;
       const record = store.get(id);
       if (!record || !record.trashedAt) return false;
+      const targetSpace = toSpace ? (record.originSpace ?? record.sync?.space) : undefined;
+      const writesPlainDisk = Boolean(
+        (targetSpace && sync.storageOf(targetSpace).mode === "folder-plain") ||
+          (!record.originSpace && record.trashedFile?.kind === "custom" && record.trashedFile.form === "plain") ||
+          (targetSpace && record.spaceOverride?.place === "custom-file" && record.trashedFile?.form === "plain")
+      );
+      if (
+        writesPlainDisk &&
+        record.pin &&
+        store.isPinLocked(id) &&
+        !(await pin.allow("Restoring a PIN-locked note to a plain file needs the PIN"))
+      ) {
+        return false;
+      }
       // Decrypting `space` ciphertext or re-sealing for a space needs the
       // keyring unlocked; a `this-device` local note restored locally stays
       // encrypted as-is and needs no unlock.
-      const needsKey = Boolean(record.enc?.preset === "space" || (toSpace && !record.sync));
+      const needsKey = Boolean(
+        record.enc?.preset === "space" || (toSpace && !record.sync) || (toSpace && writesPlainDisk)
+      );
       if (needsKey && keyring.isSetUp && !keyring.isUnlocked && !(await run("crypto.unlock"))) {
         return false;
       }

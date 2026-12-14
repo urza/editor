@@ -777,10 +777,249 @@ export function createDocStore({
     await persist({ ...record });
   }
 
+  /** @param {any} err */
+  function isNotFoundErr(err) {
+    if (!err) return false;
+    if (err instanceof UnavailableError) return err.reason === "missing" || isNotFoundErr(err.cause);
+    return err.name === "NotFoundError" || err.code === "notFound";
+  }
+
   /**
-   * Explicit user Move to trash (or Remove from list for a file-backed note,
-   * §28). Refuses any file-backed record with `file.unwritten` so unsaved text
-   * not yet on disk is never lost.
+   * Drop one file handle from memory, IndexedDB, and sibling windows.
+   * @param {string | undefined} handleId
+   */
+  async function deleteHandleRecord(handleId) {
+    if (!handleId) return;
+    handles.delete(handleId);
+    needsPermission.delete(handleId);
+    await deleteHandle(handleId);
+    post("file-handle", { kind: "delete", id: handleId });
+  }
+
+  /**
+   * Prepare the IndexedDB body for a note entering 30-day Trash. Synced notes
+   * always rest encrypted in IndexedDB: already-armored ciphertext stays as-is,
+   * while plain space text encrypts with `"space"` when the space's recipients
+   * are known, falling back to `"this-device"` when they are empty (for example
+   * after `loseSpace`). Local plain notes remain plain in Trash.
+   * @param {BufferRecord} record
+   * @param {string} rawContent
+   * @param {string | undefined} space
+   * @param {import("../storage/idb.js").EncMeta} [existingEnc]
+   * @param {string} [existingFirstLine]
+   * @returns {Promise<{ content: string, enc?: import("../storage/idb.js").EncMeta, firstLine?: string }>}
+   */
+  async function sealTrashBody(record, rawContent, space, existingEnc, existingFirstLine) {
+    if (!space) {
+      return {
+        content: rawContent,
+        enc: record.enc ? { ...record.enc } : undefined,
+        firstLine: record.enc
+          ? (record.firstLine ?? firstLineTitle(plain.get(record.id) ?? ""))
+          : undefined,
+      };
+    }
+    if (age.isArmored(rawContent)) {
+      return {
+        content: rawContent,
+        enc: existingEnc ? { ...existingEnc } : record.enc ? { ...record.enc } : codec.newEncMeta("space"),
+        firstLine: existingFirstLine ?? record.firstLine,
+      };
+    }
+    const members = spaces.recipients(space);
+    if (members.length > 0 && keyring.isSetUp) {
+      const seq = spaces.logSeq(space);
+      /** @type {import("../storage/idb.js").EncMeta} */
+      const enc = { v: 1, preset: "space", spaceSeq: seq };
+      const content = await codec.encode(rawContent, enc, keyring, members);
+      return { content, enc, firstLine: firstLineTitle(rawContent) };
+    }
+    if (keyring.isSetUp) {
+      const enc = codec.newEncMeta("this-device");
+      const content = await codec.encode(rawContent, enc, keyring);
+      return { content, enc, firstLine: firstLineTitle(rawContent) };
+    }
+    return { content: rawContent, firstLine: firstLineTitle(rawContent) };
+  }
+
+  /**
+   * Write a trashed custom file back to its remembered handle (`tf.handleId`).
+   * Returns true if the record is now linked to the custom file (even if the
+   * disk write failed and held the body as `file.unwritten`), false if the
+   * handle no longer exists at all.
+   * @param {BufferRecord} record
+   * @param {NonNullable<BufferRecord["trashedFile"]>} tf
+   * @param {{ space?: string, text?: string, wireCiphertext?: string, persistRecord?: boolean }} [opts]
+   * @returns {Promise<boolean>}
+   */
+  async function writeBackCustomFile(record, tf, opts = {}) {
+    if (!tf.handleId) return false;
+    let handle = handles.get(tf.handleId);
+    if (!handle) {
+      const stored = await getHandle(tf.handleId).catch(() => undefined);
+      if (stored?.handle) {
+        handle = stored.handle;
+        handles.set(tf.handleId, handle);
+      }
+    }
+    if (!handle) {
+      delete record.trashedFile;
+      return false;
+    }
+    const wantEnc = tf.form === "enc" || (!tf.form && Boolean(record.enc));
+    const prevSpaceSeq = wireSpaceSeq(record);
+    /** @type {string} */
+    let diskContent;
+    /** @type {string | undefined} */
+    let decoded = opts.text;
+
+    if (wantEnc) {
+      if (opts.wireCiphertext && age.isArmored(opts.wireCiphertext)) {
+        diskContent = opts.wireCiphertext;
+      } else if (record.enc && typeof record.content === "string" && age.isArmored(record.content)) {
+        diskContent = record.content;
+      } else {
+        if (decoded === undefined) {
+          decoded = record.enc ? await plainOf(record) : (record.content ?? "");
+        }
+        if (decoded === undefined) return false;
+        const preset = opts.space ? "space" : "this-device";
+        const probe = { ...record, enc: codec.newEncMeta(preset) };
+        diskContent = await encodeFor(probe, decoded);
+        record.enc = probe.enc;
+        record.firstLine = probe.firstLine;
+      }
+    } else {
+      if (decoded === undefined) {
+        decoded = record.enc ? await plainOf(record) : (record.content ?? "");
+      }
+      if (decoded === undefined) return false;
+      diskContent = decoded;
+      delete record.enc;
+      plain.delete(record.id);
+      if (record.sync) record.sync.spaceSeq = prevSpaceSeq;
+      if (opts.space) record.firstLine = firstLineTitle(diskContent);
+      else delete record.firstLine;
+    }
+
+    record.kind = "file";
+    record.file = {
+      handleId: tf.handleId,
+      name: tf.name,
+      ...(tf.path ? { path: tf.path } : {}),
+    };
+    delete record.trashedFile;
+    record.content = diskContent;
+    if (wantEnc && decoded !== undefined && isMyTab(record.id)) plain.set(record.id, decoded);
+
+    try {
+      if (!(await ensurePermission(handle, "readwrite"))) {
+        throw new Error("permission not granted");
+      }
+      const written = await writeFile(handle, diskContent);
+      record.file.mtime =
+        typeof written?.mtime === "number" ? written.mtime : await lastModified(handle);
+      wrote(record);
+    } catch (err) {
+      await failWrite(record, err);
+    }
+
+    if (opts.persistRecord ?? true) await persist({ ...record });
+    if (!isMyTab(record.id)) dropBody(record);
+    return true;
+  }
+
+  /**
+   * Write a restored or revived note back to disk when its space or saved
+   * `trashedFile` belongs on disk. Shared across all three restore/revive
+   * paths: offline in-place Restore to space, post-push Restore / Restore to
+   * space, and remote edit revival of an offline-trashed note in applyRemote().
+   *
+   * @param {BufferRecord} record
+   * @param {{
+   *   space?: string,
+   *   trashedFile?: BufferRecord["trashedFile"],
+   *   text?: string,
+   *   wireCiphertext?: string,
+   *   persistRecord?: boolean,
+   * }} [opts]
+   */
+  async function restoreDiskPlacement(record, opts = {}) {
+    const tf = opts.trashedFile ?? record.trashedFile;
+    const space = opts.space ?? (record.sync ? spaceOf(record) : undefined);
+
+    if (space) {
+      if (record.spaceOverride?.place === "app") {
+        if (tf?.handleId) await deleteHandleRecord(tf.handleId);
+        delete record.trashedFile;
+        if (opts.persistRecord) await persist({ ...record });
+        return;
+      }
+      if (record.spaceOverride?.place === "custom-file" && tf?.kind === "custom" && tf.handleId) {
+        const wantPlain = tf.form !== "enc" && (tf.form === "plain" || !record.enc);
+        if (!wantPlain || opts.text !== undefined || keyring.isUnlocked) {
+          const wroteCustom = await writeBackCustomFile(record, tf, {
+            space,
+            text: opts.text,
+            wireCiphertext: opts.wireCiphertext,
+            persistRecord: opts.persistRecord,
+          });
+          if (wroteCustom) return;
+        } else {
+          // Locked while reviving a custom plain file: keep trashedFile so
+          // the note stays safely encrypted in IndexedDB until unlock.
+          if (opts.persistRecord) await persist({ ...record });
+          return;
+        }
+      }
+      if (tf?.handleId) await deleteHandleRecord(tf.handleId);
+      delete record.trashedFile;
+      const cfg = storageOf(space);
+      if (cfg.mode !== "app") {
+        const savedForm = record.spaceOverride?.form;
+        const needUnlock = cfg.mode === "folder-plain" && opts.text === undefined && !keyring.isUnlocked;
+        if (!needUnlock) {
+          try {
+            await placeInSpace(record, {
+              space,
+              text: opts.text,
+              wireCiphertext: opts.wireCiphertext,
+              persistRecord: opts.persistRecord ?? true,
+            });
+            if (savedForm === "enc" && cfg.mode === "folder-plain" && !record.enc && keyring.isUnlocked) {
+              await encrypt(record.id, "space").catch(() => {});
+            } else if (savedForm === "plain" && cfg.mode === "folder-enc" && record.enc && keyring.isUnlocked) {
+              await decrypt(record.id).catch(() => {});
+            }
+            return;
+          } catch (err) {
+            console.log("[vrtti] restore to space folder deferred:", record.id, err);
+          }
+        }
+      }
+      if (opts.persistRecord) await persist({ ...record });
+      return;
+    }
+
+    if (tf?.kind === "custom" && tf.handleId) {
+      const wroteCustom = await writeBackCustomFile(record, tf, {
+        text: opts.text,
+        persistRecord: opts.persistRecord,
+      });
+      if (wroteCustom) return;
+    }
+
+    if (tf?.handleId) await deleteHandleRecord(tf.handleId);
+    delete record.trashedFile;
+    if (opts.persistRecord) await persist({ ...record });
+  }
+
+  /**
+   * Explicit user Move to trash across all four note states (local in app,
+   * local file, space in app, space file). Saves the body into 30-day Trash,
+   * deletes any linked disk file before mutating the record, and queues a
+   * `deleted` tombstone for synced notes with `rev > 0`. Refuses cleanly
+   * without mutating the record when the linked file cannot be deleted on disk.
    * @param {string} id
    * @returns {Promise<boolean>}
    */
@@ -792,53 +1031,109 @@ export function createDocStore({
     dropTimers(id);
     if (pending) await persistNow(id);
 
+    const space = record.sync ? spaceOf(record) : undefined;
+    /** @type {BufferRecord["trashedFile"]} */
+    let trashedFile;
+    /** @type {string | undefined} */
+    let trashBody;
+    /** @type {import("../storage/idb.js").EncMeta | undefined} */
+    let trashEnc = record.enc ? { ...record.enc } : undefined;
+    /** @type {string | undefined} */
+    let trashFirstLine = record.firstLine;
+    /** @type {string | undefined} */
+    let oldSpaceHandleId;
+
     if (record.kind === "file" && record.file) {
-      // Unsaved text in IndexedDB has not reached disk yet (§23, §28).
-      if (record.file.unwritten) return false;
-      if (record.sync && record.sync.rev > 0) {
-        // Detach sync for other devices without touching the file on disk,
-        // drop the handle now, and let afterPush forget the hidden record.
-        const handleId = record.file.handleId;
-        handles.delete(handleId);
-        needsPermission.delete(handleId);
-        await deleteHandle(handleId);
-        delete record.file;
-        record.kind = "scratch";
-        record.content = "";
-        delete record.title;
-        delete record.firstLine;
-        delete record.closedAt;
-        delete record.trashedAt;
-        plain.delete(id);
-        record.sync = {
-          ...record.sync,
-          rev: record.sync.rev,
-          dirty: true,
-          space: spaceOf(record),
-          tombstone: "detached",
-          forget: true,
-        };
-        delete record.sync.priorDirty;
-        record.updatedAt = Date.now();
-        await persist({ ...record });
-        await closeHere(id);
-        return true;
+      const handle = handleFor(record);
+      if (!handle || !canRemoveFile(handle)) {
+        throw new Error("trash: cannot delete file on disk");
       }
-      await forget(id);
-      await closeHere(id);
-      return true;
+      // Read the body BEFORE deleting the disk file so 30-day Trash always
+      // holds the latest text (working copy, `file.unwritten`, or disk read).
+      /** @type {string} */
+      let raw;
+      /** @type {import("../storage/idb.js").EncMeta | undefined} */
+      let fetchedEnc;
+      /** @type {string | undefined} */
+      let fetchedFirstLine;
+      if (typeof record.content === "string") {
+        raw = record.content;
+      } else {
+        try {
+          raw = await body(id);
+        } catch (err) {
+          if (isNotFoundErr(err) && record.sync && record.sync.rev > 0 && spaces.fetchDoc) {
+            const fetched = await spaces.fetchDoc(id);
+            if (!fetched || fetched.kind !== "text" || typeof fetched.content !== "string") {
+              throw err;
+            }
+            raw = fetched.content;
+            fetchedEnc = fetched.meta?.enc;
+            const sealedMeta = await unseal(fetched.meta?.sealed);
+            if (sealedMeta?.line !== undefined) fetchedFirstLine = sealedMeta.line;
+          } else {
+            throw err;
+          }
+        }
+      }
+      const sealed = await sealTrashBody(record, raw, space, fetchedEnc, fetchedFirstLine);
+      trashBody = sealed.content;
+      trashEnc = sealed.enc;
+      trashFirstLine = sealed.firstLine;
+
+      const form = wantsEncryptedDisk(record) ? "enc" : "plain";
+      if (record.file.spaceManaged) {
+        trashedFile = { kind: "space", name: record.file.name, form };
+        oldSpaceHandleId = record.file.handleId;
+      } else {
+        trashedFile = {
+          kind: "custom",
+          handleId: record.file.handleId,
+          name: record.file.name,
+          ...(record.file.path ? { path: record.file.path } : {}),
+          form,
+        };
+      }
+
+      // Delete the file on disk BEFORE mutating the record. Treat NotFoundError
+      // as already gone; any other error refuses Move to trash without change.
+      try {
+        await removeFile(handle);
+      } catch (err) {
+        if (!isNotFoundErr(err)) throw err;
+      }
+    } else if (space && !record.enc) {
+      const sealed = await sealTrashBody(record, record.content ?? "", space);
+      trashBody = sealed.content;
+      trashEnc = sealed.enc;
+      trashFirstLine = sealed.firstLine;
     }
 
+    if (oldSpaceHandleId) await deleteHandleRecord(oldSpaceHandleId);
+
     const now = Date.now();
+    if (trashedFile) {
+      record.trashedFile = trashedFile;
+      delete record.file;
+      record.kind = "scratch";
+      diskFailed.delete(id);
+    }
+    if (trashBody !== undefined) record.content = trashBody;
+    if (trashEnc) record.enc = trashEnc;
+    else delete record.enc;
+    if (trashFirstLine !== undefined) record.firstLine = trashFirstLine;
+    else delete record.firstLine;
+    delete record.pendingPull;
     record.trashedAt = now;
     delete record.closedAt;
+    liveDocs.delete(id);
+    liveFirstLines.delete(record);
     plain.delete(id);
+
     if (record.sync) {
       record.updatedAt = now;
       if (record.sync.tombstone === "detached") {
-        // A detach already waits (a synced file, or "Stop syncing" of a build
-        // before 2026-11-27, which promised that the text stays everywhere):
-        // never turn a pending detach into a space-wide delete (§28).
+        // Keep any legacy pending detach from an older build as a detach (§28).
         if (record.sync.rev > 0) {
           record.sync = { ...record.sync, dirty: true };
         } else {
@@ -846,8 +1141,8 @@ export function createDocStore({
           await toLocal(record);
         }
       } else {
-        const space = spaceOf(record);
-        record.originSpace = space;
+        const s = spaceOf(record);
+        record.originSpace = s;
         if (record.sync.rev > 0) {
           const priorDirty = Boolean(record.sync.dirty && !record.sync.rewrap);
           // Spread `record.sync` so a pending `purge` (§5, §27) survives.
@@ -855,10 +1150,11 @@ export function createDocStore({
             ...record.sync,
             rev: record.sync.rev,
             dirty: true,
-            space,
+            space: s,
             tombstone: "deleted",
             priorDirty,
           };
+          delete record.sync.spaceSeq;
         } else {
           // Never pushed to the server: settle directly into local Trash.
           delete record.sync;
@@ -877,6 +1173,10 @@ export function createDocStore({
    * @param {BufferRecord} record
    */
   async function hidePendingDelete(record) {
+    if (record.trashedFile?.handleId) {
+      await deleteHandleRecord(record.trashedFile.handleId);
+    }
+    delete record.trashedFile;
     delete record.trashedAt;
     delete record.originSpace;
     delete record.closedAt;
@@ -937,15 +1237,15 @@ export function createDocStore({
 
   /**
    * Restore a trashed note (§28).
-   * - `toSpace: true`: puts the note back into its `originSpace` and opens it
-   *   in the current workspace. While the delete tombstone is still pending
+   * - `toSpace: true`: puts the note back into its `originSpace`, writes its
+   *   file back to disk when applicable via `restoreDiskPlacement`, and opens
+   *   it in the current workspace. While the delete tombstone is still pending
    *   offline, cancels the tombstone in place (preserving `priorDirty`,
    *   `rewrap`, and `purge`); once settled, mints a fresh `docId` and seals for
-   *   current space members so re-sync never hits a 409 loop (preserving the
-   *   `.age` file handle when file-backed).
-   * - `toSpace: false`: restores a local copy into Recent with a fresh `docId`
-   *   (decrypting `space` ciphertext while keeping `this-device` local
-   *   encryption encrypted at rest). Legacy trashed file links keep their handle.
+   *   current space members so re-sync never hits a 409 loop.
+   * - `toSpace: false`: restores a local custom file back to its path in Recent,
+   *   or restores a trashed space/in-app note as an in-app local copy in Recent
+   *   with no space-folder file.
    *
    * @param {string} id
    * @param {{toSpace?: boolean}} [opts]
@@ -954,17 +1254,20 @@ export function createDocStore({
     const record = buffers.get(id);
     if (!record || !record.trashedAt) return null;
 
-    // A legacy pre-§27 plain file cannot push plaintext to a space; restore
-    // it locally with its file handle intact unless it is already `.age`.
     if (toSpace && !(record.kind === "file" && record.file && !record.enc)) {
       const space = record.originSpace ?? record.sync?.space;
       if (!space || spaces.modeOf(space) === undefined) return null;
       if (isUserTrashed(record) && record.sync) {
         // Offline delete has not reached the server yet: undo in place,
         // keeping `purge` and `rewrap` intact by spreading `record.sync`.
+        const needPlain =
+          storageOf(space).mode === "folder-plain" ||
+          (record.spaceOverride?.place === "custom-file" && record.trashedFile?.form === "plain");
+        if (needPlain && !keyring.isUnlocked) throw new Error("restore: the keyring is locked");
         const dirty = Boolean(
           record.sync.priorDirty || record.sync.rewrap || record.sync.purge
         );
+        const tf = record.trashedFile;
         delete record.trashedAt;
         delete record.originSpace;
         delete record.closedAt;
@@ -975,15 +1278,15 @@ export function createDocStore({
         delete nextSync.forget;
         record.sync = nextSync;
         record.updatedAt = Date.now();
-        await persist({ ...record });
+        await restoreDiskPlacement(record, { space, trashedFile: tf, persistRecord: true });
         await workspaces.addTab(record.id);
         activate(record.id);
         emit("change");
         return record;
       }
       if (!keyring.isUnlocked) throw new Error("restore: the keyring is locked");
-      // File-backed trashed records keep their body on disk (`content` was
-      // stripped by persist), so read through body() before decoding.
+      // Legacy pre-Step-5 file-backed trashed records keep their body on disk
+      // (`content` was stripped by persist), so read through body() if needed.
       const encoded = record.file ? await body(record.id) : (record.content ?? "");
       const text = record.enc ? await plainOf(record, encoded) : encoded;
       if (text === undefined) throw new Error("restore: this note cannot be read here");
@@ -1000,23 +1303,47 @@ export function createDocStore({
         fresh.kind = "file";
         fresh.file = { ...record.file };
       }
+      if (record.spaceOverride) fresh.spaceOverride = { ...record.spaceOverride };
       copyNoteMeta(fresh, record);
       await sealForSpace(fresh, space);
       buffers.set(fresh.id, fresh);
-      await persist({ ...fresh });
+      if (fresh.file) {
+        await persist({ ...fresh });
+      } else {
+        await restoreDiskPlacement(fresh, {
+          space,
+          trashedFile: record.trashedFile,
+          text,
+          persistRecord: true,
+        });
+      }
       await workspaces.addTab(fresh.id);
       activate(fresh.id);
-      // Detach the handle from the old trashed record right before forget(record.id):
-      // if sealForSpace above threw (e.g. lost write permission), record.file stays
-      // intact in memory for the next try, and here forget() leaves the shared
-      // handle row in IndexedDB.
+      // Detach any handle adopted by `fresh` before forget(record.id) so the
+      // shared handle row stays in IndexedDB.
       delete record.file;
+      if (fresh.file?.handleId && record.trashedFile?.handleId === fresh.file.handleId) {
+        delete record.trashedFile;
+      }
       await forget(record.id);
       emit("change");
       return fresh;
     }
 
-    // Trashed file-backed record restored locally: clear trashedAt, keep its handle.
+    // Local custom file restored from Trash: recreate the file on disk and
+    // return the record to Recent with its handle re-linked.
+    if (!record.originSpace && record.trashedFile?.kind === "custom") {
+      const now = Date.now();
+      delete record.trashedAt;
+      delete record.originSpace;
+      record.updatedAt = now;
+      record.closedAt = now;
+      await restoreDiskPlacement(record, { persistRecord: true });
+      emit("change");
+      return record;
+    }
+
+    // Legacy pre-Step-5 trashed file-backed record restored locally: keep its handle.
     if (record.kind === "file" && record.file) {
       delete record.trashedAt;
       delete record.originSpace;
@@ -1029,9 +1356,10 @@ export function createDocStore({
       return record;
     }
 
-    // Restore as local into Recent with a fresh docId (avoids 409 loop if
-    // later re-synced to a space). Decrypt `space` ciphertext into plain local
-    // text, while keeping `this-device` local encryption encrypted at rest.
+    // Restore as local into Recent with a fresh docId and NO disk file (avoids
+    // 409 loop if later re-synced to a space, and never writes to a space
+    // folder). Decrypt `space` ciphertext into plain local text, while keeping
+    // `this-device` local encryption encrypted at rest.
     const now = Date.now();
     /** @type {BufferRecord} */
     const fresh = {
@@ -1137,7 +1465,7 @@ export function createDocStore({
       // wipe its local body from Trash and keep the hidden tombstone queued.
       if (record.sync?.tombstone) {
         await hidePendingDelete(record);
-      } else if (record.file) {
+      } else if (record.file || record.trashedFile?.handleId) {
         await forget(record.id);
       } else {
         buffers.delete(record.id);
@@ -3481,7 +3809,7 @@ export function createDocStore({
     } else {
       fork.content =
         "conflict copy of " +
-        (record.file ? record.file.name : titleOf(record)) +
+        (record.file && !record.file.spaceManaged ? record.file.name : titleOf(record)) +
         " (" +
         new Date().toISOString() +
         ")\n\n" +
@@ -4693,6 +5021,15 @@ export function createDocStore({
       } else if (spaces.modeOf(revivedSpace) === "tab") {
         await workspaces.addTab(id, MAIN_WORKSPACE);
       }
+      // Write revived file back to disk (space folder or custom-file override)
+      // through the shared restoreDiskPlacement helper.
+      await restoreDiskPlacement(record, {
+        space: revivedSpace,
+        wireCiphertext: change.meta?.enc ? (change.content ?? "") : undefined,
+        persistRecord: true,
+      });
+      if (isMyTab(id) && record.file) await announceReplace(record);
+      emit("change");
       // In "Keep in drawer" ("list") mode without a live Space Window, the
       // revived note stays closed in the space drawer with its full body.
     }
@@ -5085,24 +5422,83 @@ export function createDocStore({
     const emptyDiscard = isEmptyDiscard(record);
     const userTrashed = isUserTrashed(record);
     const dirty = Boolean(record.sync?.dirty && !record.sync.rewrap) || saveTimers.has(id);
+    const space = record.sync ? spaceOf(record) : undefined;
     // The text, not the ciphertext: a lost note may be encrypted for members
     // this device is not one of any more, but what it typed is in memory.
     materialize(id);
     const typed = record.enc ? plain.get(id) : undefined;
     dropTimers(id);
-    // A file body not in memory needs no copy: it is the file, and the trash
-    // never touches the file. Skip forking if this device already trashed or
-    // discarded the note.
-    if (dirty && !emptyDiscard && !userTrashed && (typed !== undefined || typeof record.content === "string")) {
-      await forkConflict(record, record.content ?? "", typed);
+
+    // For a file-backed note, read the body and remove the disk file inside
+    // try/catch so an unmounted drive or missing browser gesture never stalls
+    // the sync pull cursor or loseSpace().
+    /** @type {string | undefined} */
+    let rawContent = typeof record.content === "string" ? record.content : undefined;
+    /** @type {BufferRecord["trashedFile"]} */
+    let trashedFile;
+    /** @type {string | undefined} */
+    let dropHandleId;
+
+    if (record.file) {
+      const handle = handleFor(record);
+      if (rawContent === undefined && handle) {
+        try {
+          rawContent = await body(id);
+        } catch (err) {
+          console.log("[vrtti] trashNote could not read file before delete:", id, err);
+        }
+      }
+      const form = wantsEncryptedDisk(record) ? "enc" : "plain";
+      if (record.file.spaceManaged) {
+        trashedFile = { kind: "space", name: record.file.name, form };
+        dropHandleId = record.file.handleId;
+      } else {
+        trashedFile = {
+          kind: "custom",
+          handleId: record.file.handleId,
+          name: record.file.name,
+          ...(record.file.path ? { path: record.file.path } : {}),
+          form,
+        };
+      }
+      if (handle && canRemoveFile(handle)) {
+        try {
+          await removeFile(handle);
+        } catch (err) {
+          if (!isNotFoundErr(err)) {
+            console.log("[vrtti] trashNote could not delete file on disk:", id, err);
+          }
+        }
+      }
+    }
+
+    // Skip forking if this device already trashed or discarded the note.
+    if (dirty && !emptyDiscard && !userTrashed && (typed !== undefined || rawContent !== undefined)) {
+      await forkConflict(record, rawContent ?? "", typed);
     }
     if (isEmpty(record) || emptyDiscard) {
-      buffers.delete(id);
-      plain.delete(id);
-      await remove(id);
-    } else {
-      await trash(record);
+      await forget(id);
+      await closeHere(id);
+      return;
     }
+
+    if (dropHandleId) await deleteHandleRecord(dropHandleId);
+    if (trashedFile) {
+      record.trashedFile = trashedFile;
+      delete record.file;
+      record.kind = "scratch";
+      diskFailed.delete(id);
+    }
+    if (rawContent !== undefined) {
+      const sealed = await sealTrashBody(record, rawContent, space);
+      record.content = sealed.content;
+      if (sealed.enc) record.enc = sealed.enc;
+      else delete record.enc;
+      if (sealed.firstLine !== undefined) record.firstLine = sealed.firstLine;
+    } else if (!record.file && typeof record.content !== "string") {
+      record.content = "";
+    }
+    await trash(record);
     await closeHere(id);
   }
 
@@ -5340,6 +5736,174 @@ export function createDocStore({
   // stamp against `file.mtime`, the stamp of this device's last read or write
   // (§23). No hashing. FileSystemObserver replaces this poll when it is
   // stable.
+  /**
+   * Handle a `NotFoundError` on a `spaceManaged` file (open or closed).
+   * Re-reads IndexedDB first to rule out a cross-window rename or unlink,
+   * confirms the space folder itself is still reachable (unmounted-drive guard),
+   * and re-stats the latest handle once. Only when the file is genuinely gone
+   * inside a reachable space folder does this move the note into 30-day Trash
+   * across the space.
+   * @param {string} id
+   * @returns {Promise<boolean>}
+   */
+  async function handleExternalSpaceFileDelete(id) {
+    return runFileOp(id, async () => {
+      // 1. Re-read IndexedDB once so a cross-window rename, unlink, or trash
+      // never looks like an external deletion.
+      const latest = await getBuffer(id).catch(() => undefined);
+      if (
+        !latest ||
+        !isDocument(latest) ||
+        !latest.file?.spaceManaged ||
+        latest.file.unwritten ||
+        !latest.sync ||
+        latest.trashedAt ||
+        latest.sync.tombstone
+      ) {
+        return false;
+      }
+      const space = spaceOf(latest);
+      if (spaces.modeOf(space) === undefined) return false;
+      if (storageOf(space).mode === "app") return false;
+
+      // 2. Unmounted-drive guard: if the space folder itself is unreachable,
+      // never auto-trash any notes.
+      const dir = await spaceDirHandle(space);
+      if (!dir || !(await isDirectoryReachable(dir))) return false;
+
+      // 3. Re-read the handle from IndexedDB and re-stat once to confirm the
+      // file is genuinely gone (not renamed by a sibling window right before).
+      const storedHandle = await getHandle(latest.file.handleId).catch(() => undefined);
+      const latestHandle = storedHandle?.handle ?? handles.get(latest.file.handleId);
+      if (!latestHandle) return false;
+      handles.set(latest.file.handleId, latestHandle);
+      try {
+        await lastModified(latestHandle);
+        return false;
+      } catch (err) {
+        if (!isNotFoundErr(err)) return false;
+      }
+
+      const record = buffers.get(id);
+      if (
+        !record ||
+        !record.file?.spaceManaged ||
+        record.file.unwritten ||
+        record.trashedAt ||
+        record.sync?.tombstone
+      ) {
+        return false;
+      }
+      if (saveTimers.has(id)) return false;
+
+      // 4. Obtain the note body for 30-day Trash.
+      materialize(id);
+      /** @type {string | undefined} */
+      let rawContent;
+      /** @type {import("../storage/idb.js").EncMeta | undefined} */
+      let fetchedEnc;
+      /** @type {string | undefined} */
+      let fetchedFirstLine;
+
+      if (typeof record.content === "string") {
+        rawContent = record.content;
+      } else if (record.enc && plain.has(id)) {
+        rawContent = plain.get(id);
+      } else if (record.sync && record.sync.rev > 0) {
+        // Closed file with no in-memory text: fetch the last server revision
+        // BEFORE queuing `deleted` so 30-day Trash keeps the body. Keep
+        // `record.sync.rev` unchanged so an unseen newer server edit returns
+        // HTTP 409 and revives the note.
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+        if (!spaces.fetchDoc) return false;
+        let fetched;
+        try {
+          fetched = await spaces.fetchDoc(id);
+        } catch (err) {
+          if (err && /** @type {any} */ (err).status === 404) {
+            await forget(id);
+            await closeHere(id);
+            return true;
+          }
+          console.log("[vrtti] external delete deferred (fetchDoc failed):", id, err);
+          return false;
+        }
+        if (!fetched || fetched.kind !== "text" || typeof fetched.content !== "string") {
+          await forget(id);
+          await closeHere(id);
+          return true;
+        }
+        rawContent = fetched.content;
+        fetchedEnc = fetched.meta?.enc;
+        const sealedMeta = await unseal(fetched.meta?.sealed);
+        if (sealedMeta?.line !== undefined) fetchedFirstLine = sealedMeta.line;
+      } else {
+        // Unpushed (rev === 0) closed note with no in-memory text: forget cleanly.
+        await forget(id);
+        await closeHere(id);
+        return true;
+      }
+
+      const sealed = await sealTrashBody(
+        record,
+        rawContent ?? "",
+        space,
+        fetchedEnc,
+        fetchedFirstLine
+      );
+
+      const oldHandleId = record.file.handleId;
+      /** @type {NonNullable<BufferRecord["trashedFile"]>} */
+      const trashedFile = {
+        kind: "space",
+        name: record.file.name,
+        form: wantsEncryptedDisk(record) ? "enc" : "plain",
+      };
+
+      await deleteHandleRecord(oldHandleId);
+
+      const now = Date.now();
+      record.trashedFile = trashedFile;
+      delete record.file;
+      record.kind = "scratch";
+      diskFailed.delete(id);
+      record.content = sealed.content;
+      if (sealed.enc) record.enc = sealed.enc;
+      else delete record.enc;
+      if (sealed.firstLine !== undefined) record.firstLine = sealed.firstLine;
+      delete record.pendingPull;
+      record.trashedAt = now;
+      delete record.closedAt;
+      record.originSpace = space;
+      record.updatedAt = now;
+      liveDocs.delete(id);
+      liveFirstLines.delete(record);
+      plain.delete(id);
+
+      if (record.sync && record.sync.rev > 0) {
+        const priorDirty = Boolean(record.sync.dirty && !record.sync.rewrap);
+        // Keep `record.sync.rev` unchanged (never advance to fetched.rev) so an
+        // unseen newer server edit returns 409 and revives the note.
+        record.sync = {
+          ...record.sync,
+          rev: record.sync.rev,
+          dirty: true,
+          space,
+          tombstone: "deleted",
+          priorDirty,
+        };
+        delete record.sync.spaceSeq;
+      } else {
+        delete record.sync;
+      }
+
+      await persist({ ...record });
+      await closeHere(id);
+      spaces.syncNow?.();
+      return true;
+    });
+  }
+
   let watching = false;
   async function checkExternalChanges() {
     // Alt-tabbing fires focus again while a pass is still awaiting disk IO.
@@ -5348,6 +5912,7 @@ export function createDocStore({
     watching = true;
     try {
       await comparePass();
+      if (isSyncLeader()) await stampRecentFiles();
     } finally {
       watching = false;
     }
@@ -5358,16 +5923,29 @@ export function createDocStore({
       const handle = handleFor(record);
       if (!handle || !record.file) continue;
       if (typeof record.content !== "string") {
-        // A tab never read has no working copy to compare: its next
-        // activation reads the file as it is. The active tab is the one
-        // exception, because it may be showing "File not available": a
-        // file that came back is read here, and the editor puts it up (§23).
-        if (record.id !== activeId) continue;
-        try {
-          await bodyOf(record.id);
-          emit("available", { id: record.id });
-        } catch {
-          // Still unavailable: the placeholder stays, the marker too.
+        // A tab never read has no working copy to compare: its next activation
+        // reads the file as it is. The active tab may be showing "File not
+        // available", so a file that came back is read here (§23). For open
+        // `spaceManaged` tabs (active or inactive), also check for external
+        // deletion inside a reachable space folder.
+        if (record.id === activeId) {
+          try {
+            await bodyOf(record.id);
+            emit("available", { id: record.id });
+          } catch (err) {
+            if (isNotFoundErr(err) && record.file.spaceManaged && !record.file.unwritten) {
+              await handleExternalSpaceFileDelete(record.id);
+            }
+          }
+        } else if (record.file.spaceManaged && !record.file.unwritten) {
+          try {
+            await lastModified(handle);
+          } catch (err) {
+            if (isNotFoundErr(err)) {
+              const deleted = await handleExternalSpaceFileDelete(record.id);
+              if (!deleted) await refreshPermissionFlag(record, err);
+            }
+          }
         }
         continue;
       }
@@ -5398,6 +5976,10 @@ export function createDocStore({
         // reload, no fork (§2).
         await replaceFromDisk(record.id, disk);
       } catch (err) {
+        if (isNotFoundErr(err) && record.file?.spaceManaged && !record.file.unwritten) {
+          const deleted = await handleExternalSpaceFileDelete(record.id);
+          if (deleted) continue;
+        }
         // Unreadable: permission dropped, or the file is gone. A poll must
         // never throw, and only the first case earns a reconnect marker.
         await refreshPermissionFlag(record, err);
@@ -5560,30 +6142,67 @@ export function createDocStore({
   }
 
   /**
-   * The sync leader's watch over Recent (§23): one stat per file-backed note
-   * with a server target, before each push round. A changed stamp marks it
-   * dirty, and the push then reads the file. Never reads a body here. A tab
-   * of any window is skipped: its window's own poll watches it, and only
-   * that window writes its record (§14).
+   * The sync leader's watch over closed synced files (§23): one stat per closed
+   * file-backed note on focus, the 30-second interval, and before each push
+   * round. Checks `isDirectoryReachable(spaceDir)` once per folder-backed space
+   * first and skips the entire space when unreachable (unmounted drive). A
+   * changed stamp marks the note dirty; a `NotFoundError` on a `spaceManaged`
+   * file inside a reachable space folder routes to external deletion.
    */
+  let stamping = false;
   async function stampRecentFiles() {
-    for (const record of [...buffers.values()]) {
-      if (!record.file || !record.sync || record.sync.tombstone || record.trashedAt) continue;
-      if (workspaces.ownerOf(record.id) !== null) continue;
-      const handle = handleFor(record);
-      if (!handle) continue;
-      let stat;
-      try {
-        stat = await lastModified(handle);
-      } catch {
-        continue;
+    if (stamping) return;
+    stamping = true;
+    try {
+      /** @type {Map<string, boolean>} */
+      const reachable = new Map();
+      /** @param {string} space */
+      const isSpaceDirReachable = async (space) => {
+        if (!reachable.has(space)) {
+          const dir = await spaceDirHandle(space);
+          reachable.set(space, Boolean(dir && (await isDirectoryReachable(dir))));
+        }
+        return Boolean(reachable.get(space));
+      };
+
+      for (const record of [...buffers.values()]) {
+        if (!record.file || !record.sync || record.sync.tombstone || record.trashedAt) continue;
+        if (workspaces.ownerOf(record.id) !== null) continue;
+        if (record.file.spaceManaged) {
+          const space = spaceOf(record);
+          if (storageOf(space).mode !== "app" && !(await isSpaceDirReachable(space))) {
+            // Unmounted/unreachable space folder: skip every file in this space
+            // without statting or auto-trashing.
+            continue;
+          }
+        }
+        if (record.file.unwritten && typeof record.content === "string") {
+          // Retry writing held content once the folder is reachable again.
+          await writeBody(record);
+          await persist({ ...record });
+          if (!isMyTab(record.id)) dropBody(record);
+          continue;
+        }
+        const handle = handleFor(record);
+        if (!handle) continue;
+        let stat;
+        try {
+          stat = await lastModified(handle);
+        } catch (err) {
+          if (isNotFoundErr(err) && record.file.spaceManaged && !record.file.unwritten) {
+            await handleExternalSpaceFileDelete(record.id);
+          }
+          continue;
+        }
+        if (stat === record.file.mtime) continue;
+        // Unknown means "never read since the migration": nothing to compare,
+        // so no edit to report, only a stamp to keep.
+        if (record.file.mtime !== undefined) markDirty(record);
+        record.file.mtime = stat;
+        await persist({ ...record });
       }
-      if (stat === record.file.mtime) continue;
-      // Unknown means "never read since the migration": nothing to compare,
-      // so no edit to report, only a stamp to keep.
-      if (record.file.mtime !== undefined) markDirty(record);
-      record.file.mtime = stat;
-      await persist({ ...record });
+    } finally {
+      stamping = false;
     }
   }
 
@@ -5637,14 +6256,10 @@ export function createDocStore({
     if (record) liveFirstLines.delete(record);
     plain.delete(id);
     await remove(id);
-    // Nothing else owns a file record's handle row (linkFile makes one per
-    // record); left behind, it would sit in the store for ever.
-    if (record?.file) {
-      handles.delete(record.file.handleId);
-      needsPermission.delete(record.file.handleId);
-      await deleteHandle(record.file.handleId);
-      post("file-handle", { kind: "delete", id: record.file.handleId });
-    }
+    // Nothing else owns a file record's or trashed custom file's handle row;
+    // left behind, it would sit in the store forever.
+    if (record?.file) await deleteHandleRecord(record.file.handleId);
+    if (record?.trashedFile?.handleId) await deleteHandleRecord(record.trashedFile.handleId);
     emit("change");
   }
 
@@ -5818,9 +6433,10 @@ export function createDocStore({
     const mine = isMyTab(id);
     if (mine && saveTimers.has(id)) return;
     // Lazy-load any file handle created or updated by a sibling window before
-    // this window attempts a disk read or stat.
-    if (record.file?.handleId && !handles.has(record.file.handleId)) {
-      const stored = await getHandle(record.file.handleId).catch(() => undefined);
+    // this window attempts a disk read, stat, or custom-file restore.
+    const incomingHandleId = record.file?.handleId ?? record.trashedFile?.handleId;
+    if (incomingHandleId && !handles.has(incomingHandleId)) {
+      const stored = await getHandle(incomingHandleId).catch(() => undefined);
       if (stored?.handle) handles.set(stored.id, stored.handle);
     }
     const previous = buffers.get(id);
@@ -5859,7 +6475,7 @@ export function createDocStore({
     // also when nothing else about the note changed.
     if (mine && isPinLocked(record) && !previous?.pin) emit("lock", { ids: [id] });
     // Trashed or removed in another window (user trash, leader lost space, or
-    // Remove from list on a synced file): the tab here closes cleanly.
+    // external deletion in a space folder): the tab here closes cleanly.
     if ((record.trashedAt || record.sync?.forget) && mine) {
       plain.delete(id);
       await closeHere(id);
