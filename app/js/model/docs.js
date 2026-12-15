@@ -2156,12 +2156,12 @@ export function createDocStore({
       record.file.mtime = mtime;
       record.file.spaceManaged = true;
     }
-    if (oldFile?.spaceManaged && oldHandle && !opts.keepOldFile) {
+    if (oldFile && oldHandle && canRemoveFile(oldHandle) && !opts.keepOldFile) {
       const same = await sameEntry(oldHandle, newHandle);
       if (!same) {
         await removeFile(oldHandle).catch((err) => {
           if (err?.name !== "NotFoundError") {
-            console.log("[vrtti] removing old space file failed:", oldFile.name, err);
+            console.log("[vrtti] removing old file failed:", oldFile.name, err);
           }
         });
       }
@@ -2343,11 +2343,12 @@ export function createDocStore({
       await encrypt(id, "space");
       return true;
     }
-    // Custom files stay on disk when Follow space moves the note back to the
-    // app or into the space folder; space-managed files are cleaned up.
+    // Moving back into a space folder (`cfg.mode !== "app"`) deletes the old
+    // custom or space file after the space-folder write succeeds; an app-only
+    // space has no target file on disk, so it leaves any custom file untouched.
     await placeInSpace(record, {
       space,
-      keepOldFile: Boolean(record.file && !record.file.spaceManaged),
+      keepOldFile: cfg.mode === "app",
     });
     if (!isMyTab(id)) dropBody(record);
     emit("change");
@@ -3840,13 +3841,19 @@ export function createDocStore({
       record.spaceOverride = { place: "custom-file", form: wantEnc ? "enc" : "plain" };
     }
 
-    // Remove any old space-managed file only when saving to a different file.
-    if (oldFile?.spaceManaged && oldHandle && !(await sameEntry(oldHandle, handle))) {
-      await removeFile(oldHandle).catch((err) => {
-        if (err?.name !== "NotFoundError") {
-          console.log("[vrtti] saveAs: removing old space file failed:", oldFile.name, err);
-        }
-      });
+    // Re-targeting an existing file-backed note is a move (out of a space
+    // folder or to a new custom path): delete the old file once the new write
+    // succeeds, unless the user picked the exact same file entry.
+    let moved = false;
+    if (oldFile && oldHandle && !(await sameEntry(oldHandle, handle))) {
+      moved = true;
+      if (canRemoveFile(oldHandle)) {
+        await removeFile(oldHandle).catch((err) => {
+          if (err?.name !== "NotFoundError") {
+            console.log("[vrtti] saveAs: removing old file failed:", oldFile.name, err);
+          }
+        });
+      }
     }
 
     record.content = diskContent;
@@ -3858,7 +3865,7 @@ export function createDocStore({
     if (!isMyTab(id)) dropBody(record);
     if (id === activeId) emit("save", { status: "saved" });
     emit("change");
-    return { record, encrypted: wantEnc };
+    return { record, encrypted: wantEnc, moved };
   }
 
   /**

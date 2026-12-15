@@ -507,10 +507,10 @@ export function mountSidebar(store, folders, sync, workspaces) {
 
     if (record.kind === "file" && record.file) {
       if (record.file.spaceManaged) {
-        items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record, "title") });
+        items.push({ label: "Set note title…", icon: "rename", act: () => renameAfterPin(record, "title") });
         if (record.title) {
           items.push({
-            label: "Use first line",
+            label: "Use first line as title",
             icon: "firstLine",
             act: () => run("buffer.rename", { id: record.id, name: "", target: "title" }),
           });
@@ -523,7 +523,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
       }
       if (hasDisk) {
         items.push({
-          label: "Save to disk…",
+          label: record.file.spaceManaged ? "Move out of space folder…" : "Move file…",
           icon: "save",
           hint: "Plain .md, or end in .age to encrypt",
           act: () => run("file.saveAs", record.id),
@@ -549,17 +549,19 @@ export function mountSidebar(store, folders, sync, workspaces) {
         }
       }
     } else {
-      items.push({ label: "Rename…", icon: "rename", act: () => renameAfterPin(record, "title") });
+      items.push({ label: "Set note title…", icon: "rename", act: () => renameAfterPin(record, "title") });
       if (record.title) {
         items.push({
-          label: "Use first line",
+          label: "Use first line as title",
           icon: "firstLine",
           act: () => run("buffer.rename", { id: record.id, name: "", target: "title" }),
         });
       }
       if (hasDisk) {
+        const spaceMode = record.sync?.space ? sync?.storageOf(record.sync.space)?.mode : undefined;
+        const inFolderSpace = Boolean(spaceMode && spaceMode !== "app");
         items.push({
-          label: "Save to disk…",
+          label: inFolderSpace ? "Save to custom file…" : "Save to disk…",
           icon: "save",
           hint: "Plain .md, or end in .age to encrypt",
           act: () => run("file.saveAs", record.id),
@@ -603,18 +605,24 @@ export function mountSidebar(store, folders, sync, workspaces) {
     }
     if (store.hasSpaceOverride(record) && record.sync?.space) {
       const storage = sync?.storageOf(record.sync.space);
-      const hint =
-        storage?.mode === "folder-enc"
-          ? "Store encrypted in " + record.sync.space + " folder"
-          : storage?.mode === "folder-plain"
-            ? "Store plain in " + record.sync.space + " folder"
-            : "Keep encrypted in the app";
-      items.push({
-        label: "Follow space",
-        icon: "sync",
-        hint,
-        act: () => run("doc.followSpace", record.id),
-      });
+      // In an app-only space, an override means the note has a custom disk file,
+      // where "Unlink file" above already returns it to app storage and clears
+      // spaceOverride. Show a reset item only for folder-backed spaces.
+      if (storage && storage.mode !== "app") {
+        const label = record.file?.spaceManaged
+          ? "Use space folder format"
+          : "Move back to space folder";
+        const hint =
+          storage.mode === "folder-enc"
+            ? "Store encrypted in " + record.sync.space + " folder"
+            : "Store plain in " + record.sync.space + " folder";
+        items.push({
+          label,
+          icon: "sync",
+          hint,
+          act: () => run("doc.followSpace", record.id),
+        });
+      }
     }
     // Two labels, not one checked item: "Decrypt" says what the click does,
     // and a check mark did not. Both local and synced disk files can toggle

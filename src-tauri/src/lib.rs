@@ -38,13 +38,12 @@ const MAIN: &str = "main";
 /// (app/js/commands/registry.js). The menu handler forwards them verbatim and
 /// never knows what a command does, so a new chord is one line here and one
 /// command on the page side. `CmdOrCtrl` gives Cmd on macOS and Ctrl elsewhere.
-const CHORDS: [(&str, &str, &str); 6] = [
+const CHORDS: [(&str, &str, &str); 5] = [
     ("buffer.new", "New", "CmdOrCtrl+N"),
     ("workspace.new", "New Window", "CmdOrCtrl+Shift+N"),
     ("buffer.save", "Save", "CmdOrCtrl+S"),
-    // The page's "Save to disk…": a scratch buffer gets its first file, a
-    // file buffer a new one (model/docs.js saveAs).
-    ("file.saveAs", "Save As…", "CmdOrCtrl+Shift+S"),
+    // No "Save As…": a static shell label promises an untracked copy, while a
+    // file-backed note in vrtti moves its single file link via the row menu.
     ("buffer.close", "Close", "CmdOrCtrl+W"),
     ("search.inFiles", "Find in Files…", "CmdOrCtrl+Shift+F"),
 ];
