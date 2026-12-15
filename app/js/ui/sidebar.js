@@ -731,9 +731,9 @@ export function mountSidebar(store, folders, sync, workspaces) {
    * "Sync to <space>" for an unsynced note, the New notes space first (§27),
    * and for a synced one "Move to <space>" for each other space of this
    * device (§27). A synced note has no "Stop syncing": it leaves its space
-   * through "Move to trash" and "Restore as local". The origin
-   * device is the hint of a move: it is what tells a lent note from one of
-   * the space's own. Flat items, since the menu has no submenus and two or
+   * through "Move to trash" and "Restore as local". Move items omit the
+   * origin-device hint to keep the menu compact; the row tooltip still shows
+   * the origin device. Flat items, since the menu has no submenus and two or
    * three spaces need none.
    *
    * @param {BufferRecord} record
@@ -746,14 +746,12 @@ export function mountSidebar(store, folders, sync, workspaces) {
     const mine = sync.mySpaces();
     if (record.sync) {
       const here = record.sync.space ?? "";
-      const from = originName(record);
       return mine
         .filter((name) => name !== here)
         .map((name) => ({
           label: "Move to " + name,
           icon: "move",
           swatch: sync.colorOf(name) || undefined,
-          hint: from ? "from " + from : undefined,
           act: () => run("doc.move", { id: record.id, space: name }),
         }));
     }
