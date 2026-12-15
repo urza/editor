@@ -237,7 +237,7 @@ const SPACE_MODES = [
 
 /** Desktop-only per-device storage choices for a space. */
 const SPACE_STORAGE_MODES = [
-  { value: "app", label: "In the app" },
+  { value: "app", label: "App storage only" },
   { value: "folder-plain", label: "Folder, plain files" },
   { value: "folder-enc", label: "Folder, encrypted files" },
 ];

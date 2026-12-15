@@ -2006,8 +2006,9 @@ async function start() {
           if (!saved) return null;
           await refreshFolders(saved.record);
           const name = saved.record.file?.name ?? "";
+          const verb = saved.moved ? "moved" : "saved";
           statusbar.notice(
-            saved.encrypted ? "saved encrypted to " + name : "saved plain to " + name
+            saved.encrypted ? verb + " encrypted to " + name : verb + " plain to " + name
           );
           return saved.record;
         } catch (err) {
