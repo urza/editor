@@ -13,7 +13,7 @@ import { events as spellEvents, isEnabled, isPlainOn, setPlainOn } from "../edit
 import { activeLangs } from "../editor/mixed.js";
 import { modelFixesCzechParagraphs, setModelFixesCzechParagraphs } from "../editor/adddiacritics.js";
 import { hasDisk, isDesktop, isPersisted, storageEstimate } from "../model/capabilities.js";
-import { BUILD } from "../version.js";
+import { getUpdateView, updateEvents } from "../model/updates.js";
 import { EDITOR, editorFontSize, UI, uiScale } from "./textsize.js";
 import { sidebarNewButtonShown } from "./newbutton.js";
 import { listRowsLong } from "./sidebar.js";
@@ -71,8 +71,8 @@ function spellSummary() {
  * One action button on an `action` row. `actions` lets a row carry two related
  * buttons side by side (e.g. "sync now" and "test" beside the sync status)
  * without splitting one concern across separate rows.
- * @typedef {{ key?: string, button: string, danger?: boolean,
- *             visible?: () => boolean,
+ * @typedef {{ key?: string, button: string | (() => string), danger?: boolean, accent?: boolean,
+ *             visible?: () => boolean, disabled?: () => boolean,
  *             act: (repaint: () => void) => any }} ActionButton
  */
 
@@ -178,13 +178,6 @@ function formatBytes(bytes) {
   }
   return bytes + " B";
 }
-
-/**
- * What the update check says at the moment, or null while it is silent
- * (the "App" section below).
- * @type {string | null}
- */
-let updateStatus = null;
 
 /** @param {string | undefined} message */
 function isUnreachableMessage(message) {
@@ -906,26 +899,34 @@ const SECTIONS = [
   {
     // The build, update check, log, and credits sit together here rather than
     // only in the status bar: phone mode has no status bar (app.css), so this
-    // is the one place a phone can ask for a new build.
+    // is the one place a phone can check for and apply a new build.
     title: "App",
     group: "system",
-    status: () => BUILD.commit,
+    status: () => getUpdateView().railStatus,
     items: [
       {
         type: "action",
         key: "update",
         label: "Version",
-        hint: "Built " + new Date(BUILD.builtAt).toLocaleString(),
-        more: "Checks for a newer build. If one exists, the app loads it and starts again.",
-        value: () => updateStatus ?? BUILD.commit,
-        button: "check",
-        // The check reports in steps ("checking…", then the result, then
-        // null a few seconds later), so each step repaints the row.
-        act: (repaint) =>
-          run("app.update", (/** @type {string | null} */ msg) => {
-            updateStatus = msg;
-            repaint();
-          }),
+        hint: () => getUpdateView().settingsHint,
+        more: "Checks for a newer app or page build. Updates download in the background and apply when you click.",
+        value: () => getUpdateView().settingsValue,
+        actions: [
+          {
+            key: "update-check",
+            button: "check",
+            visible: () => getUpdateView().kind !== "ready",
+            disabled: () => getUpdateView().settingsBusy,
+            act: () => run("app.update"),
+          },
+          {
+            key: "update-apply",
+            button: () => (getUpdateView().action === "restart" ? "restart" : "reload"),
+            accent: true,
+            visible: () => getUpdateView().kind === "ready",
+            act: () => run("app.applyUpdate"),
+          },
+        ],
       },
       {
         // Here, beside the build: a report of a problem needs both.
@@ -1023,9 +1024,13 @@ function labelBlock(label, hint, more) {
  */
 function makeActionButton(spec, refresh) {
   const button = document.createElement("button");
-  button.className = spec.danger ? "settings-button settings-button-danger" : "settings-button";
+  button.className = spec.danger
+    ? "settings-button settings-button-danger"
+    : spec.accent
+      ? "settings-button settings-button-accent"
+      : "settings-button";
   button.type = "button";
-  button.textContent = spec.button;
+  button.textContent = typeof spec.button === "function" ? spec.button() : spec.button;
   if (spec.key) button.dataset.key = spec.key;
   button.addEventListener("click", async () => {
     button.disabled = true;
@@ -1034,7 +1039,7 @@ function makeActionButton(spec, refresh) {
       // command runs on this stack and not on a timer.
       await spec.act(refresh);
     } finally {
-      button.disabled = false;
+      button.disabled = Boolean(spec.disabled?.());
       // The action changed what other rows report (a granted permission, a
       // new figure), so repaint the panel and not just this row.
       refresh();
@@ -1591,6 +1596,8 @@ function makeRow(item, refresh) {
       }
       for (const { el, spec } of buttons) {
         if (spec.visible) el.hidden = !spec.visible();
+        if (typeof spec.button === "function") el.textContent = spec.button();
+        if (spec.disabled) el.disabled = Boolean(spec.disabled());
       }
     };
     row.appendChild(controls);
@@ -1946,6 +1953,12 @@ export function mountSettings(deps = {}) {
   // A note change can update space counts or the active note's language rows
   // while the panel is open.
   store?.events.addEventListener("change", () => {
+    if (!panel.hidden) refresh();
+  });
+
+  // Live update checks, download progress, and ready state paint the App row
+  // and rail status while Settings stays open.
+  updateEvents.addEventListener("change", () => {
     if (!panel.hidden) refresh();
   });
 

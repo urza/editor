@@ -115,6 +115,10 @@ struct Shell {
     /// The page build each window reported with `page_ready`, for Help >
     /// About. An older page reports none.
     builds: HashMap<String, String>,
+    /// Windows whose page opted into the in-app update UI (`updateUi: true` in
+    /// `page_ready`). While at least one window has it, shell updates appear in
+    /// the status bar and Settings instead of opening modal OS dialogs.
+    update_ui: HashSet<String>,
     /// The window the user used last. An "Open with" arrives while Explorer
     /// or Finder has focus, when every vrtti window reports unfocused, and
     /// it belongs where the user was working, not in main by default.
@@ -161,6 +165,8 @@ pub fn run() {
             close_workspace,
             page_ready,
             set_word_wrap,
+            update::shell_check_update,
+            update::shell_install_update,
             disk::disk_pick_folder,
             disk::disk_pick_file,
             disk::disk_pick_save,
@@ -207,7 +213,10 @@ pub fn run() {
                 on_close_requested(window.app_handle(), window.label());
             }
             WindowEvent::Destroyed => forget_window(window.app_handle(), window.label()),
-            WindowEvent::Focused(true) => remember_focus(window.app_handle(), window.label()),
+            WindowEvent::Focused(true) => {
+                remember_focus(window.app_handle(), window.label());
+                update::on_focus(window.app_handle());
+            }
             // Files dropped on this window (§24). Tauri's native handler is
             // on, the default; on Windows that is also what keeps HTML5 drop
             // events from the page, and the page has none.
@@ -322,6 +331,9 @@ fn desktop_marker_js(platform: &str, version: &str, hostname: &str) -> String {
         // and can be newer than the shell, so it shows "Open location" only
         // when this says so (app/js/model/capabilities.js, canReveal).
         "reveal": true,
+        // This shell has the in-app updater bridge (shell_check_update,
+        // shell_install_update, and shell.updateState broadcasts).
+        "updater": true,
     });
     format!("window.vrttiDesktop = {desktop};\n{}", debug::RECORDER_JS)
 }
@@ -539,6 +551,7 @@ fn mark_not_ready<R: Runtime>(app: &AppHandle<R>, label: &str) {
     let state = app.state::<Mutex<Shell>>();
     let mut shell = state.lock().unwrap_or_else(|err| err.into_inner());
     shell.ready.remove(label);
+    shell.update_ui.remove(label);
 }
 
 fn forget_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
@@ -547,9 +560,46 @@ fn forget_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
     shell.ready.remove(label);
     shell.pending.remove(label);
     shell.builds.remove(label);
+    shell.update_ui.remove(label);
     if shell.focused.as_deref() == Some(label) {
         shell.focused = None;
     }
+}
+
+/// True when at least one open window reported `updateUi: true` in `page_ready`.
+/// Used by src/update.rs to keep shell updates inside the quiet in-app UI
+/// instead of opening modal OS dialogs (while keeping the dialog fallback when
+/// an older page build is still loaded).
+pub(crate) fn has_update_ui<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let state = app.state::<Mutex<Shell>>();
+    let shell = state.lock().unwrap_or_else(|err| err.into_inner());
+    shell
+        .update_ui
+        .iter()
+        .any(|label| app.get_webview_window(label).is_some())
+}
+
+/// Forward a command to every open window that opted into the in-app update UI.
+pub(crate) fn broadcast_update_ui<R: Runtime>(app: &AppHandle<R>, id: &str, arg: Option<Value>) {
+    let labels: Vec<String> = {
+        let state = app.state::<Mutex<Shell>>();
+        let shell = state.lock().unwrap_or_else(|err| err.into_inner());
+        shell.update_ui.iter().cloned().collect()
+    };
+    for label in labels {
+        if let Some(window) = app.get_webview_window(&label) {
+            eval_command(&window, id, arg.as_ref());
+        }
+    }
+}
+
+/// Forward a command directly to a single ready window (used by update::sync_window).
+pub(crate) fn send_window_command<R: Runtime>(
+    window: &WebviewWindow<R>,
+    id: &str,
+    arg: Option<&Value>,
+) {
+    eval_command(window, id, arg);
 }
 
 /// The build the window's page reported, for Help > About (src/update.rs).
@@ -615,16 +665,30 @@ async fn close_workspace<R: Runtime>(app: AppHandle<R>, id: String) -> Result<()
 
 /// The page's bridge listens now: drain what waited for this window. `build`
 /// is the page's commit id (app/js/version.js), absent from an older page.
+/// `update_ui` is true when this page supports the in-app update indicator.
 #[tauri::command]
-fn page_ready<R: Runtime>(window: WebviewWindow<R>, build: Option<String>) -> Result<(), String> {
-    if let Some(build) = build.filter(|build| valid_build(build)) {
+fn page_ready<R: Runtime>(
+    window: WebviewWindow<R>,
+    build: Option<String>,
+    update_ui: Option<bool>,
+) -> Result<(), String> {
+    let wants_update_ui = update_ui.unwrap_or(false);
+    {
         let state = window.app_handle().state::<Mutex<Shell>>();
         let mut shell = state.lock().unwrap_or_else(|err| err.into_inner());
-        shell.builds.insert(window.label().to_string(), build);
+        if let Some(build) = build.filter(|build| valid_build(build)) {
+            shell.builds.insert(window.label().to_string(), build);
+        }
+        if wants_update_ui {
+            shell.update_ui.insert(window.label().to_string());
+        }
     }
     let queued = take_pending(window.app_handle(), window.label());
     for (id, arg) in queued {
         eval_command(&window, &id, arg.as_ref());
+    }
+    if wants_update_ui {
+        update::sync_window(&window);
     }
     Ok(())
 }

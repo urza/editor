@@ -795,6 +795,45 @@ body {
 #status-model { color: var(--st-gutter-fg); font-size: var(--ui-sm); }
 #status-model:hover { color: var(--st-sidebar-heading); }
 
+/* Unified update status/action button (model/updates.js, ui/statusbar.js):
+   hidden when up to date. Ready updates use a calm Mariana green pill matching
+   .status-lang proportions; transient check/download/error states stay text-only. */
+#status-update {
+  flex: 0 0 auto;
+  font: inherit;
+  font-size: var(--ui-sm);
+  line-height: 1.2;
+  padding: 1px 8px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9aa7b4;
+  white-space: nowrap;
+  cursor: default;
+}
+#status-update[hidden] { display: none; }
+#status-update.ready {
+  border-color: rgba(153, 199, 148, 0.55);
+  background: rgba(153, 199, 148, 0.14);
+  color: #c7e3c3;
+  cursor: pointer;
+}
+#status-update.ready:hover {
+  border-color: rgba(153, 199, 148, 0.8);
+  background: rgba(153, 199, 148, 0.24);
+  color: #e4f3e2;
+}
+#status-update.error {
+  color: var(--st-caret);
+}
+#status-update.clickable {
+  cursor: pointer;
+}
+#status-update.info.clickable:hover,
+#status-update.error.clickable:hover {
+  text-decoration: underline;
+}
+
 /* Note zoom indicator (ui/zoom.js): the label is the percent of the open
    note, 100 % too. A click resets. */
 #status-zoom { color: var(--st-gutter-fg); font-size: var(--ui-sm); }
@@ -1999,6 +2038,17 @@ body.shift-held #open-list .buffer-row:hover .buffer-close {
 }
 #settings-panel .settings-button-danger:hover {
   background: var(--st-danger-bg);
+  color: #FFFFFF;
+}
+
+#settings-panel .settings-button-accent {
+  border-color: rgba(153, 199, 148, 0.65);
+  background: rgba(153, 199, 148, 0.14);
+  color: #d6ecd3;
+}
+#settings-panel .settings-button-accent:hover {
+  border-color: rgba(153, 199, 148, 0.9);
+  background: rgba(153, 199, 148, 0.26);
   color: #FFFFFF;
 }
 
@@ -3277,6 +3327,22 @@ html.phone #thumb-list {
   transform: translate(calc(var(--reach) * -0.7071), calc(var(--reach) * -0.7071));
 }
 html.phone #thumb-settings { transform: translate(calc(var(--reach) * -1), 0); }
+
+/* Quiet green dot on the collapsed thumb button and on the Settings gear in
+   phone mode (which hides #statusbar) when a new page build is ready. */
+html.phone #new-fab.has-update:not([aria-expanded="true"])::after,
+html.phone #thumb-settings.has-update::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #99C794;
+  box-shadow: 0 0 0 2px var(--st-sidebar-selected);
+  pointer-events: none;
+}
 
 /* Not a scale, as #new-fab:active has: transform holds the button's place. */
 html.phone #thumb-menu button:active { background: var(--st-selection-border); }

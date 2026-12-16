@@ -13,6 +13,7 @@
 
 import { run } from "../commands/registry.js";
 import { desktopHostname } from "../model/capabilities.js";
+import { getUpdateView, updateEvents } from "../model/updates.js";
 import { events as spellEvents, isEnabled } from "../editor/spellcheck.js";
 import { editorEvents } from "../editor/editor.js";
 import { activeLangs } from "../editor/mixed.js";
@@ -56,7 +57,10 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
     en: /** @type {HTMLElement} */ (document.getElementById("status-en")),
   };
   const statusModel = /** @type {HTMLElement} */ (document.getElementById("status-model"));
+  const statusUpdate = /** @type {HTMLButtonElement} */ (document.getElementById("status-update"));
   const statusZoom = /** @type {HTMLElement} */ (document.getElementById("status-zoom"));
+  const phoneFab = document.getElementById("new-fab");
+  const phoneSettings = document.getElementById("thumb-settings");
   // Phone mode hides the status bar, so a notice goes here too (app.css
   // shows it in phone mode only).
   const phoneNotice = /** @type {HTMLElement} */ (document.getElementById("notice"));
@@ -307,6 +311,33 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
     renderState();
   }
 
+  // ---- Unified update indicator ---------------------------------------------
+
+  function renderUpdate() {
+    const view = getUpdateView();
+    const show = view.kind !== "idle" && Boolean(view.label);
+    statusUpdate.hidden = !show;
+    statusUpdate.textContent = show ? view.label : "";
+    statusUpdate.title = view.title;
+    statusUpdate.setAttribute("aria-label", view.title || view.label);
+    statusUpdate.disabled = !view.clickable;
+    statusUpdate.className = show
+      ? view.kind + (view.clickable ? " clickable" : "")
+      : "";
+    phoneFab?.classList.toggle("has-update", view.hasReady);
+    phoneSettings?.classList.toggle("has-update", view.hasReady);
+  }
+
+  statusUpdate.addEventListener("click", () => {
+    const view = getUpdateView();
+    if (view.action === "reload" || view.action === "restart") {
+      run("app.applyUpdate");
+    } else if (view.action === "details") {
+      run("app.updateDetails");
+    }
+  });
+  updateEvents.addEventListener("change", renderUpdate);
+
   // ---- Ask model (vllm) -----------------------------------------------------
 
   function renderModel() {
@@ -350,6 +381,7 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
   renderPos();
   renderSpell();
   renderState();
+  renderUpdate();
   renderModel();
   renderZoom();
   return { notice, endNotice };

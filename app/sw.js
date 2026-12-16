@@ -3,7 +3,7 @@
 // app files change. gen_sw.py also writes the version into the line below,
 // so this file changes with every build: an iPhone ignored a change of the
 // imported sw-precache.js alone and kept an old build. Do not drop the ?v=.
-importScripts("./sw-precache.js?v=d5798340d1ae-473062271b5f");
+importScripts("./sw-precache.js?v=8929e6e2a225-473062271b5f");
 
 const CACHE = "vrtti-" + self.__PRECACHE.version;
 // Spellcheck WASM + Czech dictionary (~8.9 MB on the wire) live in their own
@@ -19,23 +19,133 @@ const SPELL_CACHE = "vrtti-spell-" + self.__PRECACHE.spellVersion;
 const EMOJI_CACHE = "vrtti-emoji";
 const EMOJI_PATH = "/vendor/twemoji/";
 
-async function ensureSpellPrecache() {
-  const urls = self.__PRECACHE.spell || [];
-  if (urls.length === 0) return;
-  const cache = await caches.open(SPELL_CACHE);
-  const missing = [];
-  for (const url of urls) {
-    if (!(await cache.match(url))) missing.push(url);
+// Synthetic cache entry holding the per-file hash map of a completed cache tier.
+// Written last during install so a partial cache is never mistaken for complete.
+const MANIFEST_URL = "./__vrtti_manifest__";
+const FETCH_CONCURRENCY = 6;
+
+/**
+ * Find the newest previous cache for a tier (`vrtti-` or `vrtti-spell-`) that
+ * recorded its per-file hash manifest.
+ * @param {string} cacheName
+ * @param {string} prefix
+ * @returns {Promise<{ cache: Cache, hashes: Record<string, string> } | null>}
+ */
+async function openPreviousTier(cacheName, prefix) {
+  const keys = await caches.keys();
+  const isSpell = prefix === "vrtti-spell-";
+  const candidates = keys
+    .filter((k) => {
+      if (k === cacheName || k === EMOJI_CACHE) return false;
+      if (isSpell) return k.startsWith("vrtti-spell-");
+      return k.startsWith("vrtti-") && !k.startsWith("vrtti-spell-");
+    })
+    .reverse();
+  for (const key of candidates) {
+    const prev = await caches.open(key);
+    const res = await prev.match(MANIFEST_URL);
+    if (!res) continue;
+    try {
+      const hashes = await res.json();
+      if (hashes && typeof hashes === "object") return { cache: prev, hashes };
+    } catch {
+      // Ignore a corrupt manifest and fall back to fresh fetches.
+    }
   }
-  if (missing.length > 0) await cache.addAll(missing);
+  return null;
+}
+
+/**
+ * Populate one precache tier (`CACHE` or `SPELL_CACHE`). Unchanged files whose
+ * hash matches the previous tier are copied locally from Cache Storage without
+ * hitting the network; only new or modified files are fetched, with `?v=<hash>`
+ * and `cache: "no-store"` so both browser HTTP cache and CDN edge cache serve
+ * exact fresh bytes even seconds after a deploy.
+ * @param {string} cacheName
+ * @param {string} prefix
+ * @param {string[]} urls
+ * @param {Record<string, string>} hashes
+ */
+async function populateTier(cacheName, prefix, urls, hashes) {
+  if (urls.length === 0) return;
+  const cache = await caches.open(cacheName);
+  const prev = await openPreviousTier(cacheName, prefix);
+
+  /** @type {string[]} */
+  const toFetch = [];
+  for (const url of urls) {
+    if (await cache.match(url)) continue;
+    const hash = hashes[url];
+    if (prev && hash && prev.hashes[url] === hash) {
+      const hit = await prev.cache.match(url);
+      if (hit) {
+        await cache.put(url, hit);
+        continue;
+      }
+    }
+    toFetch.push(url);
+  }
+
+  // "./" and "./index.html" carry identical bytes; fetch index.html once and
+  // store a clone under "./" so scope-root navigations hit cache with one less
+  // round-trip and never risk a redirect on "./".
+  let mirrorRoot = false;
+  const rootIdx = toFetch.indexOf("./");
+  if (rootIdx !== -1) {
+    if (toFetch.includes("./index.html")) {
+      toFetch.splice(rootIdx, 1);
+      mirrorRoot = true;
+    } else {
+      const existingIndex = await cache.match("./index.html");
+      if (existingIndex) {
+        await cache.put("./", existingIndex);
+        toFetch.splice(rootIdx, 1);
+      }
+    }
+  }
+
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.min(FETCH_CONCURRENCY, toFetch.length) },
+    async () => {
+      while (cursor < toFetch.length) {
+        const url = toFetch[cursor++];
+        const hash = hashes[url];
+        const fetchTarget = url === "./" ? "./index.html" : url;
+        const reqUrl = hash ? fetchTarget + "?v=" + hash : fetchTarget;
+        const res = await fetch(reqUrl, { cache: "no-store" });
+        if (!res.ok) throw new Error("precache " + url + ": HTTP " + res.status);
+        if (mirrorRoot && url === "./index.html") {
+          await cache.put("./", res.clone());
+        }
+        await cache.put(url, res);
+      }
+    }
+  );
+  await Promise.all(workers);
+
+  // Write the manifest last so an aborted install never looks complete.
+  /** @type {Record<string, string>} */
+  const tierHashes = {};
+  for (const url of urls) {
+    if (hashes[url]) tierHashes[url] = hashes[url];
+  }
+  await cache.put(
+    MANIFEST_URL,
+    new Response(JSON.stringify(tierHashes), {
+      headers: { "content-type": "application/json" },
+    })
+  );
 }
 
 self.addEventListener("install", (event) => {
   const appUrls = self.__PRECACHE.app || self.__PRECACHE.files || [];
+  const spellUrls = self.__PRECACHE.spell || [];
+  const hashes = self.__PRECACHE.hashes || {};
   event.waitUntil(
     Promise.all([
-      caches.open(CACHE).then((cache) => cache.addAll(appUrls)),
-      ensureSpellPrecache(),
+      populateTier(CACHE, "vrtti-", appUrls, hashes),
+      populateTier(SPELL_CACHE, "vrtti-spell-", spellUrls, hashes),
     ]).then(() => self.skipWaiting())
   );
 });
@@ -68,6 +178,7 @@ self.addEventListener("fetch", (event) => {
   // (checkForUpdate in js/model/capabilities.js). The cache below matches
   // with ignoreSearch, so it would answer with the old version.js.
   if (url.searchParams.has("live")) return;
+  if (url.pathname.endsWith("/__vrtti_manifest__")) return;
 
   event.respondWith(
     // caches.match without a cache name searches every cache, so an already

@@ -148,6 +148,10 @@ def write_modulepreloads():
     return len(links)
 
 
+def file_hash(rel):
+    return hashlib.sha256((APP / rel).read_bytes()).hexdigest()[:10]
+
+
 def hash_files(paths):
     digest = hashlib.sha256()
     for rel in paths:
@@ -173,12 +177,23 @@ def main():
     # "./" first: it is the URL a navigation to the scope root actually uses.
     app_urls = ["./"] + ["./" + rel.as_posix() for rel in app_files]
     spell_urls = ["./" + rel.as_posix() for rel in spell_files]
+
+    # Per-file content hashes let sw.js reuse unchanged entries from the
+    # previous cache during install and fetch only changed files (with ?v= to
+    # bypass both browser HTTP cache and GitHub Pages edge cache).
+    hashes = {"./": file_hash(Path("index.html"))}
+    for rel in app_files:
+        hashes["./" + rel.as_posix()] = file_hash(rel)
+    for rel in spell_files:
+        hashes["./" + rel.as_posix()] = file_hash(rel)
+
     body = "self.__PRECACHE = " + json.dumps(
         {
             "version": version,
             "spellVersion": spell_version,
             "app": app_urls,
             "spell": spell_urls,
+            "hashes": hashes,
         },
         indent=2,
     ) + ";\n"
