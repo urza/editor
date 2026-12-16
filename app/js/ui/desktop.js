@@ -114,13 +114,32 @@ export function closeWorkspaceWindow(id) {
 }
 
 /**
+ * Ask the desktop shell to check for a newer shell build using its own signed
+ * updater endpoint. Zero arguments: the page never supplies URLs or keys.
+ */
+export function checkShellUpdate() {
+  if (!isDesktop) return Promise.resolve();
+  return invoke("shell_check_update", {});
+}
+
+/**
+ * Install the verified pending shell update and restart the desktop app.
+ * Callers must flush all open windows before calling this.
+ */
+export function installShellUpdate() {
+  if (!isDesktop) return Promise.resolve();
+  return invoke("shell_install_update", {});
+}
+
+/**
  * @param {{workspaces: ReturnType<typeof import("../model/workspace.js").createWorkspaces>,
  *          folders: ReturnType<typeof import("../model/folders.js").createFolderStore>,
- *          isBlankBuffer: (id: string) => boolean}} deps
+ *          isBlankBuffer: (id: string) => boolean,
+ *          onShellUpdate?: (state: any) => void}} deps
  *   isBlankBuffer says whether a tab holds nothing worth a window: a scratch
  *   buffer with no text, or a buffer that no longer exists.
  */
-export function mountDesktop({ workspaces, folders, isBlankBuffer }) {
+export function mountDesktop({ workspaces, folders, isBlankBuffer, onShellUpdate }) {
   if (!isDesktop) return;
 
   /** @type {Map<string, number>} */
@@ -128,6 +147,10 @@ export function mountDesktop({ workspaces, folders, isBlankBuffer }) {
 
   /** @param {string} id @param {string} source @param {any} [arg] */
   function dispatch(id, source, arg) {
+    if (id === "shell.updateState") {
+      onShellUpdate?.(arg);
+      return;
+    }
     const now = performance.now();
     // Only a bare chord can be a repeat. A command with an argument is a
     // request: three files dropped at once are three disk.open commands in
@@ -152,8 +175,9 @@ export function mountDesktop({ workspaces, folders, isBlankBuffer }) {
   // The ready handshake (desktop-wrapper-goose-patterns.md §1): the shell
   // queues a chord or a dissolve for this window until this call, so a key
   // pressed during the boot is not lost. The build id lets Help > About in
-  // the shell say which page it shows.
-  invoke("page_ready", { build: BUILD.commit }).catch((err) =>
+  // the shell say which page it shows, and `updateUi: true` tells the shell
+  // to push update state into the quiet in-app UI instead of modal dialogs.
+  invoke("page_ready", { build: BUILD.commit, updateUi: true }).catch((err) =>
     console.log("[vrtti desktop] ready failed", err)
   );
 
@@ -189,7 +213,17 @@ export function mountDesktop({ workspaces, folders, isBlankBuffer }) {
   // main never lists a folder in the shell, and a record from before that
   // rule is the one way one gets here. The loop then opens its window like
   // any other's.
-  if (workspaces.id === MAIN_WORKSPACE) {
+  // Skip reopenAtLaunch after an in-app reload ("Update ready" click): sibling
+  // windows are already open and reloading alongside main, so scanning their
+  // Web Locks mid-reload could otherwise dissolve a blank scratch window.
+  let reloading = false;
+  try {
+    reloading = sessionStorage.getItem("vrtti.reloading") === "1";
+    if (reloading) sessionStorage.removeItem("vrtti.reloading");
+  } catch {
+    // Ignore storage restriction.
+  }
+  if (workspaces.id === MAIN_WORKSPACE && !reloading) {
     reopenAtLaunch().catch((err) => console.log("[vrtti desktop] reopen failed", err));
   }
 

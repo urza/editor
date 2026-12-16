@@ -222,6 +222,7 @@
 <link rel="modulepreload" href="./js/storage/fsa.js">
 <link rel="modulepreload" href="./js/storage/native.js">
 <link rel="modulepreload" href="./js/model/capabilities.js">
+<link rel="modulepreload" href="./js/model/updates.js">
 <link rel="modulepreload" href="./js/model/docs.js">
 <link rel="modulepreload" href="./js/model/folders.js">
 <link rel="modulepreload" href="./js/model/channel.js">
@@ -574,6 +575,10 @@
     <span id="status-device" hidden></span>
     <!-- "Line 12, Column 8 · 214 words", from ui/statusbar.js. -->
     <span id="status-pos"></span>
+    <!-- Quiet unified update button (model/updates.js, ui/statusbar.js):
+         hidden while up to date; appears when a page build or desktop shell
+         update is ready (or while a manual check/download runs). -->
+    <button id="status-update" type="button" hidden></button>
     <!-- Ask model (vllm), text-only button before zoom (ui/statusbar.js).
          Hidden here and shown while the sync server has a model and an
          editable note is open; phone mode hides the whole #statusbar. -->

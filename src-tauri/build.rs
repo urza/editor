@@ -11,6 +11,8 @@ fn main() {
             "close_workspace",
             "page_ready",
             "set_word_wrap",
+            "shell_check_update",
+            "shell_install_update",
             "disk_pick_folder",
             "disk_pick_file",
             "disk_pick_save",

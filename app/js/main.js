@@ -25,11 +25,11 @@ import {
 import { isDirectoryReachable, openDirectoryPicker, openFilePicker, sameEntry } from "./storage/fsa.js";
 import { handleFromRoot, isNativeHandle, pruneRoots } from "./storage/native.js";
 import {
-  checkForUpdate,
   hasDisk,
   isDesktop,
   requestPersistence,
 } from "./model/capabilities.js";
+import { createUpdateManager } from "./model/updates.js";
 import { createDocStore, KEYRING_ID, titleOf } from "./model/docs.js";
 import { createFolderStore } from "./model/folders.js";
 import { on, post } from "./model/channel.js";
@@ -73,7 +73,13 @@ import { mountSidebar } from "./ui/sidebar.js";
 import { mountStatusbar } from "./ui/statusbar.js";
 import { mountTitle } from "./ui/title.js";
 import { mountShortcuts } from "./ui/shortcuts.js";
-import { closeWorkspaceWindow, mountDesktop, openWorkspaceWindow } from "./ui/desktop.js";
+import {
+  checkShellUpdate,
+  closeWorkspaceWindow,
+  installShellUpdate,
+  mountDesktop,
+  openWorkspaceWindow,
+} from "./ui/desktop.js";
 import { mountResizer } from "./ui/resizer.js";
 import { mountShell, phoneMode } from "./ui/shell.js";
 import { mountTextSize } from "./ui/textsize.js";
@@ -594,23 +600,36 @@ async function start() {
     // asks through the registry like every other UI (architecture.md §9).
     run: () => requestPersistence(),
   });
+  const updates = createUpdateManager({
+    flushAllWindows: () => store.flushAllWindows(),
+    checkShell: () => checkShellUpdate(),
+    installShell: () => installShellUpdate(),
+    showDetails: (title, text) => {
+      void showNote({ title, text });
+    },
+  });
+
   register({
     id: "app.update",
-    title: "Check for update",
-    // Settings passes its row repaint. The shell's Help > Check for updates…
-    // sends this command with no argument (src-tauri/src/update.rs), and the
-    // shell's dialog speaks only for the shell, so the page's result goes to
-    // the status bar. Sticky, until the check's own null 3 s after the
-    // result: the shell's dialog opens at about the same time, and a 1.5 s
-    // notice would end behind it unread.
-    run: (onStatus) =>
-      checkForUpdate(
-        typeof onStatus === "function"
-          ? onStatus
-          : (/** @type {string | null} */ msg) =>
-              msg ? statusbar.notice("page: " + msg, true) : statusbar.endNotice(),
-        { beforeReload: () => store.flushAll() }
-      ),
+    title: "Check for updates",
+    // Triggered from Settings > App, the command palette, or the desktop
+    // shell's Help > Check for updates… menu item (which passes
+    // `{ source: "shell-menu" }` because Rust already started the shell check).
+    run: (arg) =>
+      updates.checkAll({
+        manual: true,
+        includeShell: arg?.source !== "shell-menu",
+      }),
+  });
+  register({
+    id: "app.applyUpdate",
+    title: "Apply ready update",
+    run: () => updates.applyUpdate(),
+  });
+  register({
+    id: "app.updateDetails",
+    title: "Show update details",
+    run: () => updates.showCurrentDetails(),
   });
 
   // The app's log (model/log.js), with a Copy button: on a phone this is
@@ -626,23 +645,6 @@ async function start() {
         confirm: "Close",
       }),
   });
-
-  // The same check on its own: a few seconds after the start, and when the
-  // app comes back to the front, at most every five minutes. An installed
-  // app on a phone is opened from the background for days and never asks;
-  // without this it ran an old build until someone pressed the button.
-  // Quiet unless it updates: the reload says the rest.
-  let lastUpdateCheck = 0;
-  const autoUpdate = () => {
-    if (Date.now() - lastUpdateCheck < 5 * 60 * 1000) return;
-    lastUpdateCheck = Date.now();
-    void checkForUpdate(
-      (msg) => {
-        if (msg?.startsWith("updating")) statusbar.notice(msg, true);
-      },
-      { beforeReload: () => store.flushAll(), auto: true }
-    );
-  };
 
   // Devices and keys (architecture.md §5, §27). No keyboard shortcuts: setup
   // runs once in a lifetime and unlock is dispatched by whatever needs a key.
@@ -2234,11 +2236,8 @@ async function start() {
       statusbar.notice(`“${displayName(rule)}” is off`);
     },
   });
-  // After the status bar exists: autoUpdate reports through it.
-  setTimeout(autoUpdate, 3000);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") autoUpdate();
-  });
+  // After the status bar exists: quiet background checks surface updates there.
+  updates.startAutoChecks();
   mountTitle(store, {
     secondary: workspaces.id !== MAIN_WORKSPACE,
     space: workspaces.current().space,
@@ -2247,6 +2246,7 @@ async function start() {
   mountDesktop({
     workspaces,
     folders,
+    onShellUpdate: (state) => updates.setShellState(state),
     isBlankBuffer: (id) => {
       const record = store.get(id);
       if (!record) return true;

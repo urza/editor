@@ -22,12 +22,25 @@ export const desktopHostname =
     ? /** @type {any} */ (window).vrttiDesktop.hostname.trim()
     : "";
 
+// Desktop shell display version (e.g. "26.12" or "26.12.1") reported by the
+// shell in window.vrttiDesktop.version. Empty in a browser.
+export const desktopVersion =
+  typeof /** @type {any} */ (window).vrttiDesktop?.version === "string"
+    ? /** @type {any} */ (window).vrttiDesktop.version.trim()
+    : "";
+
 // "Open location" in the row menu needs the shell command `disk_reveal`. The
 // page updates from the web and the shell from its own installer, so a new
 // page can run in a shell that predates the command. The shell says that it
 // has it; the menu shows no item otherwise.
 export const canReveal =
   isDesktop && /** @type {any} */ (window).vrttiDesktop?.reveal === true;
+
+// Unified in-app desktop updater bridge (`shell_check_update`,
+// `shell_install_update`, and `shell.updateState` events). Older shell builds
+// lack it and continue using their native dialog until updated once.
+export const hasShellUpdater =
+  isDesktop && /** @type {any} */ (window).vrttiDesktop?.updater === true;
 
 // "Can this device open files and folders at all?" Every gate about disk asks
 // this one, because the shell reaches disk through Rust and needs no browser
@@ -46,11 +59,6 @@ export const hasWorkers = typeof Worker !== "undefined";
 // only test before, and on an iPhone it said "up to date" while the server
 // had a newer build: reg.update() can resolve before the install starts, and
 // WebKit may keep serving its old cache. The live build number is the truth.
-const UPDATE_TRIES_KEY = "vrtti.updateTries";
-// Reloads for one build before the app stops trying on its own; the button
-// still works. Each one deletes the old caches, so a second one only fails
-// while the CDN still serves old files (Pages: max-age=600).
-const AUTO_TRIES = 2;
 // How long to wait for a newly discovered service worker to install and
 // activate before giving up on this check.
 const INSTALL_WAIT_MS = 30000;
@@ -76,10 +84,10 @@ async function liveCommit() {
 /**
  * The commit that Cache Storage currently serves for `./js/version.js`, or
  * null if none is cached. Matches the exact lookup sw.js uses on reload so
- * checkForUpdate can tell when a background SW install already completed.
+ * callers can tell when a background SW install already completed.
  * @returns {Promise<string | null>}
  */
-async function cachedCommit() {
+export async function cachedCommit() {
   if (!("caches" in window)) return null;
   try {
     const hit = await caches.match("./js/version.js", { ignoreSearch: true });
@@ -105,10 +113,10 @@ async function isLiveCached(reg, live) {
 /**
  * Check whether the `./sw.js` currently served by the network names a cache
  * version this device does not already hold. Returns false when the CDN still
- * serves the old sw.js (Pages: max-age=600) so checkForUpdate skips the 30 s
- * wait instead of stalling for an `updatefound` that will never fire. Fails
- * open (true) so WebKit on slow networks keeps the full 30 s window when a
- * newer sw.js is actually live.
+ * serves the old sw.js (Pages: max-age=600) so checks skip the 30 s wait
+ * instead of stalling for an `updatefound` that will never fire. Fails open
+ * (true) so WebKit on slow networks keeps the full 30 s window when a newer
+ * sw.js is actually live.
  * @returns {Promise<boolean>}
  */
 async function swHasUpdate() {
@@ -127,23 +135,22 @@ async function swHasUpdate() {
   }
 }
 
-/** @returns {{commit: string, count: number}} */
-function readTries() {
-  try {
-    return JSON.parse(sessionStorage.getItem(UPDATE_TRIES_KEY) ?? "null") ?? { commit: "", count: 0 };
-  } catch {
-    return { commit: "", count: 0 };
+/**
+ * Clear old app caches before a fallback reload while keeping the emoji cache
+ * and content-addressed spellcheck caches (8.9 MB of dictionaries, C4).
+ */
+export async function clearAppCachesForReload() {
+  if (!("caches" in window)) return;
+  for (const name of await caches.keys()) {
+    if (
+      name.startsWith("vrtti-") &&
+      name !== "vrtti-emoji" &&
+      !name.startsWith("vrtti-spell-")
+    ) {
+      await caches.delete(name);
+    }
   }
-}
-
-/** @param {{commit: string, count: number} | null} tries */
-function writeTries(tries) {
-  try {
-    if (tries) sessionStorage.setItem(UPDATE_TRIES_KEY, JSON.stringify(tries));
-    else sessionStorage.removeItem(UPDATE_TRIES_KEY);
-  } catch {
-    // Without sessionStorage the automatic check may reload one time more.
-  }
+  console.log("[vrtti] cleared stale app caches for reload");
 }
 
 /**
@@ -200,99 +207,82 @@ export function newWorkerSettled(reg, before = reg.active, ms = INSTALL_WAIT_MS)
 }
 
 /**
- * Load the build on the server, if it is not this one. onStatus receives
- * short progress strings, then null when the caller should restore its
- * normal display. Resolves true when the page is about to reload.
- *
- * When a background worker already cached the live build, this reloads at
- * once. When the CDN still serves the old sw.js (or a new worker fails to
- * activate within 30 seconds and nothing is still installing), old app caches
- * are cleared before reload so the page loads fresh files from the network.
- * While a worker is still installing on a slow connection, caches stay intact
- * and the reload waits for a later check.
- * @param {(msg: string | null) => void} [onStatus]
- * @param {{beforeReload?: () => Promise<void>, auto?: boolean, installWaitMs?: number}} [opts]
- *   beforeReload: save what waits in a debounce. auto: the check at start or
- *   on return, which stops after AUTO_TRIES reloads for one build.
+ * @typedef {{
+ *   status: "upToDate" | "ready" | "installing" | "pendingCdn" | "error",
+ *   commit?: string,
+ *   clearCacheOnReload?: boolean,
+ *   message?: string,
+ * }} PageUpdateResult
  */
-export async function checkForUpdate(onStatus = () => {}, opts = {}) {
-  const clear = () => setTimeout(() => onStatus(null), 4000);
-  onStatus("checking…");
+
+/**
+ * Check whether the server has a newer page build and warm its service worker
+ * cache quietly in the background. Never calls `location.reload()`: the
+ * caller (`model/updates.js`) surfaces a quiet in-app button so the user
+ * chooses when to reload.
+ * @param {{ auto?: boolean, installWaitMs?: number, onDownloading?: (commit: string) => void }} [opts]
+ * @returns {Promise<PageUpdateResult>}
+ */
+export async function checkPageUpdate(opts = {}) {
   let live;
   try {
     live = await liveCommit();
   } catch (err) {
     console.log("[vrtti] update check failed:", err);
-    onStatus("check failed (offline?)");
-    clear();
-    return false;
+    return {
+      status: "error",
+      message: navigator.onLine
+        ? "Could not check for updates."
+        : "Offline: could not check for updates.",
+    };
   }
   if (live === BUILD.commit) {
-    writeTries(null);
-    onStatus("up to date (" + live + ")");
-    clear();
-    return false;
+    return { status: "upToDate", commit: live };
   }
-  const tries = readTries();
-  const count = tries.commit === live ? tries.count : 0;
-  if (opts.auto && count >= AUTO_TRIES) {
-    console.log("[vrtti] the server has build", live, "but this device still loads", BUILD.commit);
-    return false;
-  }
-  console.log("[vrtti] updating from build", BUILD.commit, "to", live);
-  onStatus("updating to " + live + "…");
+
+  console.log("[vrtti] newer build available:", BUILD.commit, "->", live);
   const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : undefined;
+  if (!reg) {
+    return { status: "ready", commit: live, clearCacheOnReload: false };
+  }
+
+  // Fast path: index.html registers sw.js at boot, so on fast internet the
+  // new worker often installs and activates before the check runs.
+  if (await isLiveCached(reg, live)) {
+    return { status: "ready", commit: live, clearCacheOnReload: false };
+  }
+
   let took = false;
-  if (reg) {
-    // Fast path: index.html registers sw.js at boot, so on fast internet the
-    // new worker often installs and activates before autoUpdate (3 s) or a
-    // manual click runs. If the active cache already serves `live`, reload at
-    // once instead of waiting on a reg.update() that finds no newer sw.js and
-    // wiping the freshly populated cache.
-    if (await isLiveCached(reg, live)) {
+  const before = reg.active;
+  try {
+    await reg.update();
+    if ((reg.active && reg.active !== before) || (await isLiveCached(reg, live))) {
       took = true;
-    } else {
-      const before = reg.active;
-      try {
-        await reg.update();
-        if ((reg.active && reg.active !== before) || (await isLiveCached(reg, live))) {
-          took = true;
-        } else if (reg.installing || reg.waiting || (await swHasUpdate())) {
-          await newWorkerSettled(reg, before, opts.installWaitMs);
-          took = Boolean(reg.active && reg.active !== before) || (await cachedCommit()) === live;
-        }
-      } catch (err) {
-        console.log("[vrtti] service worker update failed:", err);
-      }
+    } else if (reg.installing || reg.waiting || (await swHasUpdate())) {
+      opts.onDownloading?.(live);
+      await newWorkerSettled(reg, before, opts.installWaitMs);
+      took = Boolean(reg.active && reg.active !== before) || (await cachedCommit()) === live;
     }
+  } catch (err) {
+    console.log("[vrtti] service worker update failed:", err);
   }
-  if (!took && reg && (reg.installing || reg.waiting)) {
-    // A worker is still installing on a slow connection. Deleting every
-    // vrtti-* cache mid-install would orphan the new worker's own precache
-    // and break offline launches once it activates; let it finish instead.
+
+  if (took) {
+    return { status: "ready", commit: live, clearCacheOnReload: false };
+  }
+  if (reg.installing || reg.waiting) {
     console.log("[vrtti] service worker is still installing; keeping caches");
-    onStatus("still updating in background");
-    clear();
-    return false;
+    return { status: "installing", commit: live };
   }
-  if (!took && "caches" in window) {
-    // Keep both the emoji cache and the content-addressed spellcheck cache so
-    // a slow-network update fallback never discards 8.9 MB of dictionaries (C4).
-    for (const name of await caches.keys()) {
-      if (
-        name.startsWith("vrtti-") &&
-        name !== "vrtti-emoji" &&
-        !name.startsWith("vrtti-spell-")
-      ) {
-        await caches.delete(name);
-      }
-    }
-    console.log("[vrtti] the service worker kept its old build; its caches are gone");
+  // CDN edge still serves the previous sw.js (Pages: max-age=600). Background
+  // checks stay quiet and try again later without touching offline caches; a
+  // manual check marks the update ready and clears stale app caches only when
+  // the user clicks reload.
+  if (opts.auto) {
+    console.log("[vrtti] server has build", live, "but sw.js is not updated yet; retrying later");
+    return { status: "pendingCdn", commit: live };
   }
-  writeTries({ commit: live, count: count + 1 });
-  await opts.beforeReload?.();
-  location.reload();
-  return true;
+  return { status: "ready", commit: live, clearCacheOnReload: true };
 }
 
 export async function requestPersistence() {

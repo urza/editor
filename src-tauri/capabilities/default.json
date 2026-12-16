@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The page origin (GitHub Pages) gets the core defaults, clipboard write (Debug > Copy spike report), the window commands of architecture.md §14.4 (open, focus, close, ready), the word wrap mark of the View menu (set_word_wrap), and the native disk backend of §17. The dialog plugin is deliberately absent: only Rust opens a picker, so a page script cannot.",
+  "description": "The page origin (GitHub Pages) gets the core defaults, clipboard write (Debug > Copy spike report), the window commands of architecture.md §14.4 (open, focus, close, ready), the word wrap mark of the View menu (set_word_wrap), the zero-argument shell updater bridge (shell_check_update, shell_install_update), and the native disk backend of §17. The dialog and updater plugins stay absent: only Rust holds the updater endpoint, signing key, and file pickers.",
   "remote": {
     "urls": [
       "https://urza.github.io/*"
@@ -19,6 +19,8 @@
     "allow-close-workspace",
     "allow-page-ready",
     "allow-set-word-wrap",
+    "allow-shell-check-update",
+    "allow-shell-install-update",
     "core:window:allow-set-title",
     "allow-disk-pick-folder",
     "allow-disk-pick-file",
