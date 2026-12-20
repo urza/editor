@@ -115,7 +115,7 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
       <p class="eyebrow">vrtti · urza/editor</p>
     </div>
     <h1>How vrtti works</h1>
-    <p class="lede">vrtti is a scratchpad text editor in the spirit of Sublime Text. Notes need no file name and no save prompt, desktop windows also open real files and folders, and optional sync sends encrypted notes through a blind server.</p>
+    <p class="lede">vrtti is an offline-first text and note editor. Notes need no file name and no save prompt, desktop windows open real files and folders, and optional sync sends encrypted notes through a blind server.</p>
     <p class="meta">
       <span class="tag ok">mental model</span>
       <span><a href="trust-model.html">How vrtti trusts devices</a></span>
@@ -158,7 +158,7 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
         <h3>Files and folders on disk (desktop)</h3>
         <ul>
           <li>Saving a scratch note to disk is optional. Once linked, the file on disk holds the text and IndexedDB keeps only a pointer to it.</li>
-          <li>An unsynced note saves as plain text (such as <code>note.md</code>). A synced note, or a file you encrypt, saves as standard <code>.age</code> (<code>note.md.age</code>).</li>
+          <li>An unsynced file saves as plain text (such as <code>note.md</code>) unless you encrypt it. On desktop, each synced space can store its notes in <b>App storage only</b>, a <b>Folder, plain files</b> (<code>.md</code>, encrypted on the wire), or a <b>Folder, encrypted files</b> (<code>.md.age</code>).</li>
           <li>Changes made by <code>git</code> or another editor appear automatically when the window gets focus.</li>
           <li>The first window is your scratchpad. In the desktop app, opening a folder gives that folder its own window, so project trees stay separate from scratch notes.</li>
         </ul>
@@ -178,8 +178,8 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
     <ul>
       <li><b>Devices and keys.</b> Your phone, your desktop, a dev machine. Each device creates its own encryption key (<code>X25519</code>), signing key (<code>Ed25519</code>), and bearer token. Private keys never leave the device. An unsynced PC works with local notes alone and never talks to a server.</li>
       <li><b>Spaces (like colored notebooks).</b> A note that syncs sits in one space. A note that does not sync sits in no space and stays on its device. Think of a space as a colored notebook (<code>personal</code>, <code>work</code>, <code>ideas</code>) with device badges on the cover: one note belongs to one space, while a device can belong to several spaces, one space, or none.</li>
-      <li><b>Tabs or titles only.</b> Each row in the sidebar carries a thin bar in its space's color. Per space, each device chooses whether incoming notes open as <b>tabs</b> or stay listed as <b>titles only</b> under <i>From server</i> until clicked.</li>
-      <li><b>Blind relay server.</b> Syncing devices push and pull through <code>Vrtti.Server</code> (ASP.NET Core on .NET 10 with one SQLite file). Every note body and its metadata (title, first line, language, PIN flag) are encrypted on the device with standard <a href="https://age-encryption.org">age</a> before leaving it.</li>
+      <li><b>Open as tabs or Keep in drawer.</b> Each row in the sidebar carries a thin bar in its space's color. Per space, each device chooses whether incoming notes <b>Open as tabs</b> or stay closed in the space drawer (<b>Keep in drawer</b>) with their full text stored locally for offline reading.</li>
+      <li><b>Blind relay server.</b> Syncing devices push and pull through <code>Vrtti.Server</code> (ASP.NET Core on .NET 11 with one SQLite file). Every note body and its metadata (title, first line, language, creation time, PIN flag) are encrypted on the device with standard <a href="https://age-encryption.org">age</a> before leaving it.</li>
       <li><b>Recovery key on paper.</b> The first device gives you a recovery key one time to store on paper or in a password manager. Every synced note includes this recovery key as a recipient. If all devices are lost, <code>age -d -i recovery.key</code> decrypts every note from the command line.</li>
     </ul>
   </section>
@@ -222,7 +222,7 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
     </figure>
 
     <ul>
-      <li><b>Invite a device in one paste.</b> Open <b>Settings › Devices › invite a device</b> on an existing device, pick the spaces for the new device (or none), and copy the <code>vrtti-invite:…</code> line, or send it with <b>Share</b>. On the new device, <b>Settings › Sync › connect</b> has one field: paste the invite there. The invite bundles the server URL, a one-time 10-character code (valid for 10 minutes), the chosen spaces, and whether each space opens as tabs or titles only. The invite dialog also shows the URL and the code on lines of their own, and the same field takes the code typed by hand. The new device picks its name and where its new notes go, and one dialog shows the wait until the existing device lets it in. Each device says when the join is complete.</li>
+      <li><b>Invite a device in one paste.</b> Open <b>Settings › Devices › invite a device</b> on an existing device, pick the spaces for the new device (or none), and copy the <code>vrtti-invite:…</code> line, or send it with <b>Share</b>. On the new device, <b>Settings › Sync › connect</b> has one field: paste the invite there. The invite bundles the server URL, a one-time 10-character code (valid for 10 minutes), the chosen spaces, and whether each space uses <b>Open as tabs</b> or <b>Keep in drawer</b>. The invite dialog also shows the URL and the code on lines of their own, and the same field takes the code typed by hand. The new device picks its name and where its new notes go, and one dialog shows the wait until the existing device lets it in. Each device says when the join is complete.</li>
       <li><b>Devices find each other.</b> Each device signs an introduction for the devices it meets. Your other devices follow these signed introductions, so a device invited with no space still shows in <b>Settings › Devices</b> on every device, and any member of a space can tick it into that space. Each of the two devices then says what changed. <a href="trust-model.html">How vrtti trusts devices</a> explains the signatures.</li>
       <li><b>Move a note between spaces.</b> <b>Move to &lt;space&gt;</b> in a note's <code>⋯</code> menu re-encrypts that note for the target space's members.</li>
       <li><b>Conflict copies without prompts.</b> When two devices edit the same note offline, the newer server revision becomes current and your local edits stay right beside it as a separate note.</li>
@@ -232,11 +232,11 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
 
   <section id="spellcheck-and-vllm">
     <h2>5. Spellcheck and the language model</h2>
-    <p>Spellcheck for English and Czech runs inside the browser offline. An optional command can ask your own vLLM model to resolve ambiguous Czech diacritics.</p>
+    <p>Spellcheck for English and Czech runs inside the browser offline. Two optional commands can ask your own vLLM model to resolve ambiguous Czech diacritics or answer a custom prompt.</p>
 
     <figure class="sketch">
       <img src="diagrams/spellcheck-and-vllm.jpg" alt="Sketch with two halves: On your device (offline) showing Harper and Hunspell in WebAssembly, and Your vLLM model (optional) showing Ctrl+K Ctrl+G sending a paragraph through the server without logging and keeping only diacritic changes.">
-      <figcaption>Spellcheck and unambiguous Czech diacritics run offline in WebAssembly. Only the explicit <code>Add diacritics (vllm)</code> command sends paragraphs through the server to your model.</figcaption>
+      <figcaption>Spellcheck and unambiguous Czech diacritics run offline in WebAssembly. Only explicit vLLM commands send text through the server to your model.</figcaption>
     </figure>
 
     <div class="cols">
@@ -252,8 +252,8 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
         <h3>Your vLLM model (optional, on command)</h3>
         <ul>
           <li>Available when your server sets <code>VRTTI_MODEL_URL</code> (an OpenAI-compatible vLLM endpoint).</li>
-          <li><b>Add diacritics (vllm)</b> (<kbd>Ctrl</kbd>+<kbd>K</kbd> <kbd>Ctrl</kbd>+<kbd>G</kbd>) is the one exception where readable paragraphs leave the device, also from an encrypted note, and only when you run the command.</li>
-          <li>The server applies a fixed Czech prompt, stores and logs zero note text, and relays the answer. vrtti checks every returned word and keeps only changes that add Czech diacritics.</li>
+          <li><b>Add diacritics (vllm)</b> (<kbd>Ctrl</kbd>+<kbd>K</kbd> <kbd>Ctrl</kbd>+<kbd>G</kbd>) and <b>Ask model (vllm)</b> (status bar <code>vllm</code> button or note menu) are the two exceptions where readable text leaves the device, also from an encrypted note, and only when you run the command.</li>
+          <li>The server stores and logs zero note text and relays the answer. For diacritics, vrtti checks every returned word and keeps only changes that add Czech diacritics; for custom prompts, you review the answer before applying it.</li>
         </ul>
       </div>
     </div>

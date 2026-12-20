@@ -4286,3 +4286,20 @@ The sync server, SQLite tables, HTTP endpoints, and wire format stay unchanged.
   Rust roots so clicking a space-folder file inside a sidebar `Open folder`
   tree focuses or reopens the existing space note instead of opening a second
   local tab.
+
+## 32. Context-aware file labels, real moves, and unified updates (2026-12-15 to 2026-12-16)
+
+### Context-aware file labels and real moves (`model/docs.js`, `ui/sidebar.js`, `ui/settings.js`, `src-tauri/src/lib.rs`)
+
+- Static row-menu labels (`Save to disk…`, `Follow space`, `Rename…`, `Use first line`) are replaced with context-aware labels that reflect where the note currently lives: `Move out of space folder…`, `Move file…`, `Save to custom file…`, `Save to disk…`, `Move back to space folder`, `Use space folder format`, `Set note title…`, and `Use first line as title`.
+- In `App storage only` spaces (renamed from `In the app` in Settings > Spaces), the redundant reset entry is hidden because `Unlink file` already returns a custom-file override to app storage.
+- Moving an existing file-backed note now deletes the old file in both directions (`saveAs` on custom files and `followSpace` moving back into a space folder), only after the new write succeeds.
+- `Save As…` (`CmdOrCtrl+Shift+S`) is removed from the desktop shell menu and chord fallback so file-backed notes keep a single tracked file link rather than promising an untracked copy.
+- `Move to <space>` row-menu items drop the secondary `"from <device>"` hint line while keeping origin-device information in the row hover tooltip.
+
+### Unified quiet update UI, safe flush, and per-file SW cache reuse (`model/updates.js`, `sw.js`, `tools/gen_sw.py`, `src-tauri/src/update.rs`, `ui/statusbar.js`, `ui/settings.js`)
+
+- Auto-reloads and modal OS update dialogs are replaced with one quiet in-app update controller (`model/updates.js`) that coordinates both web page builds and signed desktop shell installers.
+- Page builds precache quietly and shell installers download in the background (with a 2-hour wall-clock cadence evaluated against `SystemTime` and rechecked on window focus, plus throttled download-percent broadcasts over `shell.updateState`). When either is ready, one calm button appears in the status bar and in Settings > App (and a subtle dot on the phone thumb button).
+- Clicking the update button (or `Help > Restart to update…` in the shell) broadcasts a flush request across all open windows (`BroadcastChannel` `flush-all` / `flushed-all` with a 2.5 s timeout) before reloading or calling `shell_install_update`.
+- `app/tools/gen_sw.py` emits per-file content hashes in `app/sw-precache.js`, and `app/sw.js` copies unchanged entries from the previous cache into the new cache during install so updates only fetch changed files.
