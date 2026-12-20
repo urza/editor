@@ -5,10 +5,8 @@
 <h1 align="center">vrtti</h1>
 
 <p align="center">
-  A scratchpad/note text editor in the spirit of Sublime Text.<br>
-  Your notes survive a restart without a save, and closing a note never asks a question.<br>
-  It runs in the browser, as an installed app on a desktop or a phone, and in a small desktop shell.<br>
-  It has optional sync across devices and strong encryption.
+  An offline-first text and note editor for desktop, browser, and phone.<br>
+  Write without save dialogs, organize synced notes into encrypted spaces or local folders, and keep full control of your files and keys.
 </p>
 
 <p align="center">
@@ -27,187 +25,94 @@
 
 ![vrtti with notes and a folder in the sidebar, and a Czech spelling suggestion open in a travel note](docs/screenshots/hero.png)
 
-## Why
+## What vrtti is
 
-Sublime Text makes a good scratchpad. You open a new tab, type, and the text is
-still there after a reboot, with no file name and no save. vrtti keeps that
-habit and removes what got in the way:
+vrtti is a fast, zero-build editor built for everyday notes, scratch text, and real files on disk. It runs directly in a web browser, installs as an offline PWA on desktop or phone, and ships as a small Tauri desktop shell that restores native shortcuts like `Ctrl+N`, `Ctrl+S`, and `Ctrl+W`.
 
-- Closing twenty unsaved tabs meant twenty confirmations. In vrtti a closed note goes to Recent.
-- The sidebar text could not be made larger. vrtti sizes the interface and the editor text separately.
-- Spellcheck for English and Czech was hard to set up. vrtti has both built in.
-- Private notes had no encryption, and the notes did not reach the phone. vrtti has optional encryption and optional sync to your own server.
+Every note saves automatically 300 ms after you stop typing. Closing a tab never asks for confirmation. Sync is optional, end-to-end encrypted with standard `age`, and runs against your own self-hosted server.
 
 ## Features
 
-### Notes that need no file
+### Notes, drawers, and unified Trash
 
-- Press `+` (or Alt+N) and type. The first line is the title until you rename the note.
-- Each note is saved to the browser's IndexedDB 300 ms after you stop typing. A crash or a reboot loses nothing.
-- Closing a note never asks. A closed local note moves to **Recent**, and a closed synced note moves to the drawer of its space. One click opens it again. A local note that stays 30 days in Recent goes to Trash.
-- Tabs, Recent, and the space drawers belong to each device and never sync.
-- **Move to trash** deletes a note with no dialog. Trash keeps it for 30 days on that device. [Recent and Trash](https://urza.github.io/editor/docs/note-lifecycle.html) shows where a note goes in each case.
-- A note you leave empty is dropped, so the sidebar does not fill with blank tabs.
+- **Instant notes.** Press `+` (or `Alt+N` / `Ctrl+N`) and type. The first line is the title until you set a custom title. When `+` targets a synced space, a smaller `+ local` button appears next to it for device-local notes.
+- **No save prompts.** Closing a local note moves it to **Recent** (30-day retention before moving to Trash). Closing a synced note moves it to its **space drawer**, where its full text stays stored locally for offline reading. Closing an empty note drops it right away.
+- **Per-device layout.** Open tabs, Recent, and space drawers belong to each device and never sync.
+- **Unified 30-day Trash.** **Move to trash** works across local notes, local files, and synced notes with no confirmation dialog. It keeps a 30-day safety copy in Trash, deletes any linked file on disk, and tells other devices in a space to trash their copies too. **Restore** or **Restore to \<space\>** brings the note and its disk file back. [Recent and Trash](https://urza.github.io/editor/docs/note-lifecycle.html) covers every transition.
 
-### Files and folders
-
-- Open a single file or a whole folder. A folder shows as a tree in the sidebar (or in its own window in the desktop app), and its files open next to your notes.
-- Saving a scratch note to disk is optional. Once you save it to disk, the file holds the only copy of the text, and vrtti is one of its editors.
-- A change made by another program appears when the window gets focus. If you also have unsaved text, vrtti keeps it in a separate note.
-- In the desktop app you can drop a file on the window, or use the system's "Open with" menu.
-
-Files and folders need Chrome or Edge on a desktop (File System Access API), or the desktop app. Firefox and phones get everything else.
-
-![How local storage works: scratch notes in IndexedDB, optional save to disk into files, and folders opening in their own window](docs/diagrams/where-notes-live.jpg)
-
-### Find in files
-
-Ctrl+Shift+F searches the notes and the folders of the current window. Click a hit to jump to the line.
-
-![Search results for "prague" across two notes and a file in the blog folder](docs/screenshots/search.png)
-
-### Syntax highlighting
-
-Markdown (with colored fenced code blocks), JavaScript, TypeScript, JSX, TSX,
-HTML, CSS, JSON and C#. A file gets its mode from the extension. A scratch note
-gets it from the content when you paste: paste JSON into an empty note and the
-note turns into JSON. The color scheme follows Sublime's Mariana.
-
-![A C# snippet with syntax colors](docs/screenshots/syntax.png)
-
-### Multiple cursors
-
-The Sublime keys work in the editor. Ctrl+D selects the next occurrence of
-the word, Alt+F3 selects all of them, Ctrl+Shift+L gives a selection one
-cursor per line, and Ctrl+Alt+Up or Down adds a cursor on the next line.
-Ctrl+click adds a cursor where you click. A drag with the middle button, or
-with Alt held, selects a column. Escape goes back to one cursor. On a Mac
-the keys are Sublime's Mac keys: Cmd+D, Ctrl+Cmd+G, Cmd+Shift+L,
-Ctrl+Shift+Up and Down, and Cmd+click.
-
-### Spellcheck in English and Czech
-
-English runs on [Harper](https://github.com/Automattic/harper), Czech on
-Hunspell with a Czech dictionary. Both run in the page as WebAssembly, so the
-check works offline and your text stays on the device. You can mix the two
-languages freely, also in one sentence: a word gets a mark only when each
-language of the note rejects it. The buttons **cs** and **en** in the status
-bar switch a language off or on for the open note, and the choice syncs with
-the note. On a phone the same switches are in Settings.
-
-A typo gets a red mark. Czech written without diacritics gets a blue mark, and
-its suggestions are the Czech words with the same letters plus diacritics
-("tlacitko" gives "tlačítko"). Hover a marked word for suggestions, press
-Ctrl+. for them as a menu, or tap the word on a phone, and pick one to apply it.
-
-**Rules and your own words.** Harper also marks grammar and style in blue, for
-example a long sentence. **Settings › Editor › Spellcheck rules and words** has
-a switch for each of its 823 rules, with a search, and a list of your own words
-("My words") that neither language marks. A mark also offers a quick button
-next to its suggestions: **Add to my words** on a red mark, and **Turn off**
-with the name of the rule on a blue one. These settings sync to all your
-devices, encrypted like a note, and they belong to no space. A second switch in
-Settings turns the blue mark for Czech without diacritics off on one device.
-
-**Add diacritics.** Two commands put the diacritics into the selection, or
-into the whole note when nothing is selected. Each one is a single undo step.
-
-- **Add diacritics (local)**, Ctrl+K Ctrl+A, changes each word that has
-  exactly one fitting Czech word. A word with more than one ("palcove" can be
-  "palcové" or "palcově") keeps its blue mark. The text stays on the device.
-- **Add diacritics (vllm)**, Ctrl+K Ctrl+G, does the same, then asks your own
-  language model for the other words, for example "ze" or "že". It shows only
-  when your sync server has a model (`VRTTI_MODEL_URL`, see
-  [server/README.md](server/README.md)). The paragraphs with such words go to
-  the sync server and from there to the model, also from an encrypted note,
-  and only when you start the command. vrtti keeps a change of the model only
-  when it adds diacritics and the result is a Czech word. In an English
-  paragraph it changes only words with a blue mark. Short Czech words such as
-  "az" or "tim" look English to the checker; the setting **Model may fix
-  English-looking words in Czech paragraphs** (Settings › Editor, on by
-  default) lets the model write "až" and "tím" in a Czech paragraph.
-
-The menu of a note (**⋯**) has the two commands too, for the whole note.
-
-![Offline English and Czech spellcheck on the device compared with the optional vLLM diacritics command](docs/diagrams/spellcheck-and-vllm.jpg)
-
-### Emoji
-
-Emoji draw as [Twemoji](https://github.com/jdecked/twemoji) graphics, so they
-look the same on every system. The graphics ship with the app and work offline.
-The text in the note keeps the normal emoji characters.
-
-### Sync to your own server (optional)
+### Spaces, sync, and desktop space folders
 
 ![Devices with their own keys syncing through a blind relay server, with colored spaces and a paper recovery key](docs/diagrams/spaces-and-sync.jpg)
 
-- The server is small: an ASP.NET Core API with one SQLite file, acting as a blind relay. A Docker image is ready (see [server/README.md](server/README.md)).
-- You choose per note what syncs, from the note's menu. Settings can turn sync on for every open note at once. **New notes** (Settings › Spaces) sends every new note of a device to one space, or keeps it local. A device with no disk, such as a phone, explains that a space keeps a copy of its notes, but it never picks one for you. A note that does not sync sits in no space and stays on its device.
-- A synced note lives in one **space**. Think of a space as a colored notebook (`personal`, `work`, `ideas`) whose cover lists the devices that can open it: one note belongs to one space, while a device can belong to many spaces, one, or none. **Settings › Devices** shows a grid of devices and spaces; tick a box to add a device, untick it to remove one. A dev machine in `work` never gets a note of `personal`, not even a title.
-- **Move to <space>** in a note's menu moves one note to another space and re-encrypts it for that space's members. A device that loses a note (a move away, or its removal from a space) keeps its copy in Trash for 30 days.
-- Each row shows its space as a thin colored bar. Each device takes a space as tabs, or as titles only under **From server** (a click fetches the note).
-- Every push is a revision. **History** lists them, and any revision opens as a copy next to the current text.
-- When two devices edit the same note, the newer server version wins, and your local text stays as a separate note. Nothing prompts and nothing is lost.
-- When the server says a note was deleted, each device moves its own copy to Trash for 30 days. The trash can at the bottom of the sidebar opens Trash, and **Restore to <space>** or **Restore as local** brings the note back. A wrong or forged delete from the server cannot wipe a note.
-- **Back up to a folder** (Settings › Spaces) writes each note of a space into a folder, as plain text or as `.age` files.
+- **Self-hosted blind relay.** Sync uses a small ASP.NET Core (`.NET 11`) + SQLite server that stores only `age`-encrypted payloads and sealed metadata. See [server/README.md](server/README.md).
+- **Colored spaces.** Synced notes live in named spaces (such as `personal`, `work`, or `ideas`). Each note belongs to one space, and each device belongs to the spaces you tick in **Settings > Devices**. A device outside a space never receives its notes or titles.
+- **Open as tabs or Keep in drawer.** Each device chooses per space whether incoming notes open as tabs or stay closed in the space drawer with their full text ready offline.
+- **Desktop space folders.** On desktop, each space in **Settings > Spaces** chooses its local storage: **App storage only**, **Folder, plain files**, or **Folder, encrypted files**. Folder-backed spaces write each note as `yyyy-MM-dd-HH-mm-<slug>.md` (or `.md.age`) using the note's creation time and first line. Even plain synced files encrypt on the wire before upload. Foreign files in the folder stay untouched.
+- **Per-note overrides and moves.** Individual notes can override their space's storage format or move to a custom file path through the note menu (`⋯`), and switch back at any time. **Move to \<space\>** moves a note to another space and re-encrypts it for that space's members.
+- **History and conflict copies.** Every push appends a server revision. **History** opens any past revision beside the current text. If two devices edit the same note offline, the newer server revision wins and your local edit stays as a separate conflict note.
+- **Folder backup.** **Back up to a folder** (**Settings > Spaces**) exports every note of a space as plain `.md` or `.md.age` files.
 
 ![The history of a synced note with three revisions](docs/screenshots/history.png)
 
-### Encryption
+### Files, folders, and windows
 
-- Each synced note is encrypted for the devices of its space and for your recovery key. The format is standard [age](https://age-encryption.org), through [typage](https://github.com/FiloSottile/typage). The server refuses plain text and holds no readable title.
-- Each device has its own key, and the key never leaves the device. By default the device keeps it in the browser, where no script can copy it, and asks nothing at start. **Ask for a passphrase at start** (Settings › Security) is for a notebook that can get stolen.
-- The first device shows a recovery key one time. Keep it offline, on paper or in a password manager. It opens every note if all devices are lost.
-- A new device joins with an invite: **invite a device** (Settings › Devices) on a device you use shows it, and the new device pastes it into the one field of **connect** (Settings › Sync). The invite holds the server URL, a one-time code, the spaces, and whether each space opens its notes as tabs or as titles only. The same dialog shows the URL and the code on lines of their own, and the field also takes the code typed by hand. The new device then selects its name and where its new notes go (Local only at first), and one dialog shows the wait until the old device lets it in. Keep the old device open and unlocked for that moment. Each device says when the join is complete. An invite can give no space: the device then joins the server only, and a device that is already a member of a space adds it to that space later, in the Space access grid of Settings › Devices. The server cannot add a reader: the member list of a space is a log of entries that your devices sign, and your devices find each other through introductions that they sign. [The trust model](https://urza.github.io/editor/docs/trust-model.html) explains the signatures.
-- A file on disk can become `name.md.age` (or `name.age`), and the `age` command line tool can decrypt it. A synced note saved to disk always saves as `.age`. The app is never the only way to read your notes.
-- **Lock with PIN** in a note's menu keeps a note off the screen until the 4-digit PIN of the device. It is a guard for the screen, not encryption.
+![How local storage works: scratch notes in IndexedDB, optional save to disk into files, and folders opening in their own window](docs/diagrams/where-notes-live.jpg)
+
+- **Single source of truth.** Every note stores its body in one place: IndexedDB or a linked file on disk. When linked to disk, the file is the truth and vrtti reloads external edits automatically on focus.
+- **Local files and folder trees.** Open single files or whole folders (in Chrome/Edge via the File System Access API, or in the desktop app via native Rust I/O). The desktop app also supports drag-and-drop and system "Open with".
+- **Windows and Space Windows.** The main window holds your scratchpad. In the desktop app, opening a folder or clicking **Open \<space\> in new window** opens a dedicated window. Closing a session window sends its notes to Recent or the space drawer; quitting keeps all open windows for the next launch.
+- **Find in files.** `Ctrl+Shift+F` searches across notes and opened folders in the current window.
+
+![Search results for "prague" across two notes and a file in the blog folder](docs/screenshots/search.png)
+
+### Editor, syntax, and typography
+
+- **CodeMirror 6 with Mariana colors.** Syntax highlighting covers Markdown (with highlighted fenced code blocks), JavaScript, TypeScript, JSX, TSX, HTML, CSS, JSON, and C#. Files pick their mode from the extension; scratch notes detect it when you paste.
+- **Separate UI and editor sizing.** Adjust sidebar and editor text sizes independently in Settings, or use `Ctrl+wheel` to zoom a single note. **View > Word Wrap** in the desktop menu toggles line wrapping per device.
+- **Multiple cursors.** `Ctrl+D` selects the next match, `Alt+F3` selects all matches, `Ctrl+Shift+L` splits a selection into one cursor per line, `Ctrl+Alt+Up/Down` adds cursors vertically, `Ctrl+click` adds a cursor, and middle-drag or `Alt+drag` selects a column (`Cmd` equivalents on macOS).
+- **Offline emoji.** Emoji render as bundled [Twemoji](https://github.com/jdecked/twemoji) SVG graphics while keeping standard Unicode characters in the file.
+
+![A C# snippet with syntax colors](docs/screenshots/syntax.png)
+
+### Offline spellcheck and optional vLLM
+
+![Offline English and Czech spellcheck on the device compared with the optional vLLM diacritics command](docs/diagrams/spellcheck-and-vllm.jpg)
+
+- **English and Czech together.** English runs on [Harper](https://github.com/Automattic/harper) and Czech on Hunspell, both in WebAssembly offline. You can mix both languages in one sentence; a word is marked only when every active language rejects it. Per-note **cs** and **en** toggles sit in the status bar (and in Settings on phone) and sync with the note.
+- **Typos, diacritics, and synced rules.** Red marks flag typos; blue marks flag Czech words missing diacritics (`tlacitko` -> `tlačítko`) and Harper grammar/style rules. Press `Ctrl+.` (or hover, or tap on phone) for fixes, **Add to my words**, or **Turn off** for a rule. **Settings > Editor > Spellcheck rules and words** searches all 823 Harper rules and manages **My words**, synced encrypted across devices.
+- **Add diacritics (local).** `Ctrl+K Ctrl+A` fixes every word with one unambiguous Czech form offline in a single undo step.
+- **Add diacritics (vllm).** `Ctrl+K Ctrl+G` resolves ambiguous Czech words (`ze` / `že`) through your own OpenAI-compatible vLLM model (`VRTTI_MODEL_URL` on the sync server). vrtti keeps only changes that add Czech diacritics to valid Czech words.
+- **Ask model (vllm).** Click **vllm** in the status bar or choose **Ask model (vllm)...** from the note menu (`⋯`) to run a custom prompt against the selection or whole note, then inspect the answer and replace, insert below, open as a new note, or copy it. Model requests relay only on your explicit command and the server stores or logs no note text.
+
+### Encryption and device trust
 
 ![Inviting a device in one paste, signed member lists, and safety rules for conflicts and 30-day Local Trash](docs/diagrams/invites-and-safety.jpg)
+
+- **Standard `age` encryption.** Every synced note encrypts for its space's current devices and your offline recovery key via [typage](https://github.com/FiloSottile/typage). Any `.age` file on disk decrypts with the standard `age` CLI.
+- **Per-device keys.** Each device generates its own `X25519` encryption key and `Ed25519` signing key. By default keys live as non-extractable WebCrypto keys with no prompt at startup. **Ask for a passphrase at start** (**Settings > Security**) wraps them with a passphrase on laptops that might be stolen.
+- **One-paste device invites.** **Settings > Devices > Invite a device** creates a one-time `vrtti-invite:...` string (valid 10 minutes) with the server URL, code, and initial spaces. Paste it into **Settings > Sync > Connect** on the new device.
+- **Signed trust chains.** Space membership logs and device introductions are signed by your devices. The server cannot add a reader or tamper with membership. See [The trust model](https://urza.github.io/editor/docs/trust-model.html).
+- **PIN screen lock.** **Lock with PIN** in a note's menu hides sensitive notes behind a per-device 4-digit PIN in the editor, previews, and search.
 
 ![The settings panel](docs/screenshots/settings.png)
 
 ### Phone
 
-Open the site in Safari or Chrome and add it to the home screen. The app works
-with one thumb there. The round button at the bottom right shows three more
-buttons: a new note, the note list, and the settings. The note list fills the
-screen, and each row shows the start of the note and the date of its last
-change. The note you changed last is at the bottom, next to the round button.
-A swipe to the left on a row closes that note. The note goes to Recent (a synced
-note goes to the drawer of its space), and a tap there opens it again. Start the
-swipe on the row and not at the screen
-edge, because Android takes a swipe from the edge as Back. On Android, Back closes the top open part (a menu, the
-round buttons, the settings, or the list). A phone shows no status bar.
-**Settings › App** shows the build and looks for a newer one.
-
-The notes are the same as on the desktop once sync is on. Phones cannot open
-folders, so sync is also the backup there.
+Open vrtti in Safari or Chrome and add it to the home screen for a one-thumb layout. The floating button at the bottom right opens a new note, the note list, and Settings. The note list anchors the most recent note at the bottom next to your thumb, swipe left closes a note into Recent or its space drawer, and Android Back closes the active overlay. Space drawers keep full note bodies offline so sync also acts as your phone backup.
 
 <p align="center">
   <img src="docs/screenshots/phone.png" width="700" alt="vrtti on a phone: a note with the round buttons open, and the note list">
 </p>
 
-### Windows
+### Quiet updates and recovery
 
-Each window has its own open notes and folders, like a Sublime window. In a
-browser a new window opens as a tab. In the desktop app it is a real window.
-
-The first window is the scratchpad. It comes back at every launch, and in the
-desktop app it never holds a folder: open a folder there and the folder gets a
-window of its own. Every other window is a session, and its title says so.
-Close a session window and its notes and files go to Recent, where you can
-open them again. Quit with windows open and they all come back.
+Both the web app (service worker precache with per-file hash reuse) and the desktop shell (signed update manifests) download updates quietly in the background without interrupting typing. When an update is ready, a single calm button appears in the status bar and in **Settings > App** (and as a dot on the phone thumb button). Clicking it flushes pending edits across all open windows before reloading or restarting. If a bad cache ever stalls startup for more than 10 seconds, an inline start watch offers a one-click reset to load the newest build without losing local notes.
 
 ## Get it
 
-**In the browser.** Open <https://urza.github.io/editor/>. To install it as an
-app, use the install button in the address bar (Chrome, Edge) or "Add to Home
-Screen" (Safari on iOS). The app works offline after the first visit.
+**Browser and PWA.** Open <https://urza.github.io/editor/>. Install it from the browser address bar (Chrome, Edge) or "Add to Home Screen" (iOS Safari). It works offline after the first visit.
 
-**Desktop app.** Browsers keep Ctrl+N and Ctrl+W for themselves, so no web page
-can use them. The desktop app is a [Tauri](https://tauri.app) window around the
-same page, and it gives these keys back. Downloads are on the
-[desktop-latest](https://github.com/urza/editor/releases/tag/desktop-latest) release:
+**Desktop app.** Download from the [desktop-latest](https://github.com/urza/editor/releases/tag/desktop-latest) release:
 
 | System  | File |
 | ------- | ---- |
@@ -215,11 +120,9 @@ same page, and it gives these keys back. Downloads are on the
 | macOS   | `vrtti-macos-universal.dmg` |
 | Linux   | `vrtti-linux-x86_64.AppImage` or `vrtti-linux-x86_64.deb` |
 
-The builds are not signed, so Windows and macOS show a warning at the first
-launch. The app updates itself. The page comes from GitHub Pages, and the
-shell checks a signed update manifest.
+Builds are currently unsigned, so Windows and macOS show a first-launch warning. Once installed, the app checks for both page and shell updates automatically.
 
-**Sync server.** Generate a token, then run the image:
+**Sync server.** Generate a registration token and run the multi-arch container behind an HTTPS reverse proxy:
 
 ```sh
 export VRTTI_TOKEN=$(openssl rand -hex 32); echo "$VRTTI_TOKEN"
@@ -229,72 +132,47 @@ docker run -d --name vrtti --restart unless-stopped \
   ghcr.io/urza/vrtti-server:latest
 ```
 
-Put a reverse proxy with HTTPS in front of it. On your first device, use
-**Settings › Sync › Sync with a server**, choose "This is the first device of
-a server", and type the URL and the token. Every other device pastes an invite
-from **invite a device** on the first one. [server/README.md](server/README.md) lists the API and all
-options.
-
-**Upgrade from a version before spaces as groups of devices.** Old and new
-devices do not work together; update all of them.
-
-1. Make a new `VRTTI_TOKEN` and start the new server image with it. Your dev
-   machines keep the old token, which the new server refuses.
-2. On your phone, update the app and type your old passphrase one time. Then
-   choose "First device on this server" and type the new token. The phone
-   takes over the spaces that exist on the server, encrypts their notes and
-   removes the readable old versions.
-3. On the phone, use **Invite a device** for each other device, with its
-   spaces. Each one joins with its invite.
-
-What the server still sees: note ids, space names, sizes, times, which device
-made each change, and the device names and member lists. A device that someone
-takes over can change the spaces it is in; it cannot touch other spaces. A
-removed device keeps what it downloaded before.
+On your first device, open **Settings > Sync > Sync with a server**, pick "This is the first device of a server", and enter the URL and token. Invite every other device from **Settings > Devices**. See [server/README.md](server/README.md) for all environment variables (including `VRTTI_MODEL_URL`) and API details.
 
 ## Keyboard shortcuts
 
-| Action         | Browser and installed app | Desktop app |
-| -------------- | ------------------------- | ----------- |
-| New note       | Alt+N                     | Ctrl+N      |
-| Close note     | Alt+W                     | Ctrl+W      |
-| Save           | automatic                 | Ctrl+S      |
-| New window     | Alt+Shift+N               | Ctrl+Shift+N |
-| Close window   | close the tab             | Ctrl+Shift+W |
-| Find in files  | Ctrl+Shift+F              | Ctrl+Shift+F |
-| Toggle sidebar | Alt+B                     | Alt+B       |
-| Zoom note      | Ctrl+wheel                | Ctrl+wheel  |
-| Spelling fixes | Ctrl+.                    | Ctrl+.      |
-| Add diacritics (local) | Ctrl+K Ctrl+A     | Ctrl+K Ctrl+A |
-| Add diacritics (vllm)  | Ctrl+K Ctrl+G     | Ctrl+K Ctrl+G |
+| Action | Browser / PWA | Desktop app |
+| ------ | ------------- | ----------- |
+| New note | `Alt+N` | `Ctrl+N` |
+| Close note | `Alt+W` | `Ctrl+W` |
+| Save now / save scratch note | automatic | `Ctrl+S` |
+| New window | `Alt+Shift+N` | `Ctrl+Shift+N` |
+| Close window | close tab | `Ctrl+Shift+W` |
+| Find in files | `Ctrl+Shift+F` | `Ctrl+Shift+F` |
+| Toggle sidebar | `Alt+B` | `Alt+B` |
+| Zoom note | `Ctrl+wheel` | `Ctrl+wheel` |
+| Spelling fixes | `Ctrl+.` | `Ctrl+.` |
+| Add diacritics (local) | `Ctrl+K Ctrl+A` | `Ctrl+K Ctrl+A` |
+| Add diacritics (vllm) | `Ctrl+K Ctrl+G` | `Ctrl+K Ctrl+G` |
 
-The Alt keys also work in the desktop app. On a Mac, Cmd takes the place of
-Ctrl. In the desktop app, Ctrl+S writes a file note to disk at once, and asks
-where to save a scratch note. Ctrl+wheel over a note zooms that note alone,
-on top of the editor text size in Settings, until you close it. **View › Word
-Wrap** in the desktop app's menu turns the folding of long lines off and on;
-off, the note scrolls sideways. The choice is kept per device.
+`Alt` shortcuts also work in the desktop app. On macOS, `Cmd` replaces `Ctrl`.
 
 ## How it is built
 
-- **No build step.** Plain JavaScript modules and one import map. There is no Node and no npm. The libraries are copied into `app/vendor/` as published files, pinned and listed in [app/VENDOR.md](app/VENDOR.md).
+- **No build step.** Plain ES modules and one import map, with zero Node and zero npm at runtime. Vendored libraries live in `app/vendor/` and are tracked in [app/VENDOR.md](app/VENDOR.md).
 - **Editor:** [CodeMirror 6](https://codemirror.net).
-- **Storage:** IndexedDB for notes, the File System Access API for files, and a small Rust disk backend in the desktop app.
-- **Offline:** a service worker caches the whole app.
-- **Desktop:** Tauri 2. The shell loads the deployed page, so a push to `main` updates the desktop app too.
-- **Server:** ASP.NET Core minimal API on .NET 10 with SQLite. It stores each note as opaque content and never looks inside. The one exception is "Add diacritics (vllm)": the paragraphs it sends pass through the server to your model, on your command only.
+- **Storage:** IndexedDB for notes and metadata, File System Access API for desktop browsers, and a native Rust disk backend in the desktop shell.
+- **Offline:** Service worker precache with per-file content hashes (`app/tools/gen_sw.py`).
+- **Desktop shell:** Tauri 2 (`src-tauri/`). Loads the deployed GitHub Pages app so web pushes update desktop installs too. See [src-tauri/README.md](src-tauri/README.md).
+- **Sync server:** ASP.NET Core minimal API on `.NET 11` with SQLite (`server/`). See [server/README.md](server/README.md).
 
-[architecture.md](architecture.md) records each design decision and the reason for it.
+[architecture.md](architecture.md) records the engineering design and decision history.
 
 ## Repository layout
 
-```
-app/            the web app, deployed to GitHub Pages as it is
-src-tauri/      the desktop shell (Tauri, Rust)
-server/         the sync server (ASP.NET Core, SQLite)
-design/icons/   icon sources and the icons that were not picked
-crypto-proto/   the age prototype that came before the real code
-docs/           the "How it works", trust model, and "Recent and Trash" pages, README screenshots and diagrams (deployed to GitHub Pages under docs/)
+```text
+app/            the web app, deployed directly to GitHub Pages
+src-tauri/      the Tauri 2 desktop shell (Rust)
+server/         the sync server (ASP.NET Core on .NET 11, SQLite)
+docs/           How it works, Trust model, Recent and Trash pages, screenshots, and diagrams
+design/icons/   icon sources and candidates
+crypto-proto/   early age encryption prototype and benchmark report
+tests/perf/     performance benchmark harness
 ```
 
 ## Run it locally
@@ -304,19 +182,15 @@ cd app
 python3 -m http.server 8000
 ```
 
-Then open <http://localhost:8000>. The modules do not load from `file://`.
-The service worker serves cached files first, so after an edit use a reload
-that bypasses the cache, or turn on "Update on reload" in the browser's
-developer tools.
+Open <http://localhost:8000> (ES modules do not load from `file://`). Because the service worker serves cached files first, use a cache-bypassing reload or enable "Update on reload" in DevTools after local edits.
 
 ## Credits
 
-- The idea and the Mariana colors come from [Sublime Text](https://www.sublimetext.com).
-- [CodeMirror](https://codemirror.net) (MIT), [Harper](https://github.com/Automattic/harper) (Apache-2.0), Hunspell (MPL-1.1) with the [Czech dictionary](https://www.npmjs.com/package/dictionary-cs) (GPL-2.0), [typage](https://github.com/FiloSottile/typage) (BSD-3-Clause) and the noble and scure libraries (MIT). [app/VENDOR.md](app/VENDOR.md) has versions and sources.
-- Graphics from [Twemoji](https://github.com/jdecked/twemoji). Copyright 2022-present Jason Sofonia & Justine De Caires. Copyright 2014-2021 Twitter, Inc and other contributors. Licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- The Mariana color scheme and multi-cursor shortcuts come from [Sublime Text](https://www.sublimetext.com).
+- [CodeMirror](https://codemirror.net) (MIT), [Harper](https://github.com/Automattic/harper) (Apache-2.0), Hunspell (MPL-1.1) with the [Czech dictionary](https://www.npmjs.com/package/dictionary-cs) (GPL-2.0), [typage](https://github.com/FiloSottile/typage) (BSD-3-Clause), and the noble and scure libraries (MIT). See [app/VENDOR.md](app/VENDOR.md) for versions and sources.
+- Emoji graphics from [Twemoji](https://github.com/jdecked/twemoji). Copyright 2022-present Jason Sofonia & Justine De Caires. Copyright 2014-2021 Twitter, Inc and other contributors. Licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-The name is Sanskrit. *Vṛtti* means the movements of the mind, and also a
-commentary written on a text.
+The name is Sanskrit. *Vṛtti* means the movements of the mind, and also a commentary written on a text.
 
 ## License
 
@@ -327,4 +201,3 @@ Science is a force for human liberation and one of humanity's greatest invention
 Technology is the physical manifestation of our discoveries. By building better tools, we overcome limitations, reduce suffering, and create abundance.
 
 Free markets enable cooperation on an extraordinary scale. Through competition, exchange, and entrepreneurship, they reward useful ideas, spread innovation, and help lift people out of poverty.
-

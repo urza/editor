@@ -5,11 +5,11 @@ raw SQL. The server stores age-encrypted content and a small `meta` object. It c
 read a note: it only checks that the content is an age file and that `meta` holds no
 readable fields.
 
-One exception, and only when the user asks for it: the command "Add diacritics (vllm)"
-sends paragraphs of a note to `POST /api/model/diacritics`, and the server passes them to
-the user's language model (see "Language model" below). The text is never stored or
-logged. This also holds for an encrypted note: the user starts the command, so the
-user decides.
+Two user-triggered exceptions relay text to the user's own language model (see "Language
+model" below): "Add diacritics (vllm)" sends paragraphs to `POST /api/model/diacritics`,
+and "Ask model (vllm)" sends a custom prompt and note text to `POST /api/model/prompt`.
+The text is never stored or logged. This also holds for an encrypted note: the user starts
+the command, so the user decides.
 
 Every push appends a revision row. The newest row of a document is the current version.
 Each device has its own token, and a space is a list of devices. See `architecture.md`,
@@ -24,18 +24,18 @@ dotnet run --project Vrtti.Server
 
 The database goes to `./data/vrtti.db`. The directory is created if it is missing.
 
-Tests:
+Build check:
 
 ```sh
-dotnet test
+dotnet build Vrtti.slnx
 ```
 
 ## Run it in Docker
 
 Every push to `main` that touches `server/` builds the image and publishes it to GitHub
 Container Registry as `ghcr.io/urza/vrtti-server`. The workflow is
-`.github/workflows/server-image.yml`. It runs `dotnet test` first, so `latest` only ever
-points at a commit whose tests passed. Tags:
+`.github/workflows/server-image.yml`. It runs `dotnet build server/Vrtti.slnx` first, so
+`latest` only ever points at a commit that compiles cleanly. Tags:
 
 - `latest` - the newest build of `main`.
 - `sha-<short commit>` - one exact build, for a rollback or a pin.
