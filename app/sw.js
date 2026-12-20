@@ -3,7 +3,7 @@
 // app files change. gen_sw.py also writes the version into the line below,
 // so this file changes with every build: an iPhone ignored a change of the
 // imported sw-precache.js alone and kept an old build. Do not drop the ?v=.
-importScripts("./sw-precache.js?v=bbf2bebf972c-473062271b5f");
+importScripts("./sw-precache.js?v=451d38e61bed-473062271b5f");
 
 const CACHE = "vrtti-" + self.__PRECACHE.version;
 // Spellcheck WASM + Czech dictionary (~8.9 MB on the wire) live in their own
@@ -18,6 +18,49 @@ const SPELL_CACHE = "vrtti-spell-" + self.__PRECACHE.spellVersion;
 // after every deploy would be waste.
 const EMOJI_CACHE = "vrtti-emoji";
 const EMOJI_PATH = "/vendor/twemoji/";
+
+// Lazy-loaded media libraries (tus-js-client, mediabunny) are excluded from the
+// install precache (tools/gen_sw.py) and cached on first use here.
+const LAZY_CACHE = "vrtti-lazy";
+const LAZY_PATH = "/vendor/lazy/";
+
+// Dedicated IndexedDB for Android Share Target payloads so the service worker
+// never opens the main "vrtti" DB (which could block schema upgrades).
+const SHARE_DB = "vrtti-share";
+const SHARE_STORE = "pending";
+
+/** @param {{ title: string, text: string, url: string, files: File[] }} payload */
+function saveSharedPayload(payload) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SHARE_DB, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(SHARE_STORE)) {
+        req.result.createObjectStore(SHARE_STORE, { keyPath: "id" });
+      }
+    };
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(SHARE_STORE, "readwrite");
+      tx.objectStore(SHARE_STORE).put({
+        id: String(Date.now()) + "-" + Math.random().toString(16).slice(2),
+        title: payload.title,
+        text: payload.text,
+        url: payload.url,
+        files: payload.files,
+        createdAt: Date.now(),
+      });
+      tx.oncomplete = () => {
+        db.close();
+        resolve(undefined);
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+    };
+  });
+}
 
 // Synthetic cache entry holding the per-file hash map of a completed cache tier.
 // Written last during install so a partial cache is never mistaken for complete.
@@ -36,7 +79,7 @@ async function openPreviousTier(cacheName, prefix) {
   const isSpell = prefix === "vrtti-spell-";
   const candidates = keys
     .filter((k) => {
-      if (k === cacheName || k === EMOJI_CACHE) return false;
+      if (k === cacheName || k === EMOJI_CACHE || k === LAZY_CACHE) return false;
       if (isSpell) return k.startsWith("vrtti-spell-");
       return k.startsWith("vrtti-") && !k.startsWith("vrtti-spell-");
     })
@@ -157,7 +200,7 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== CACHE && k !== SPELL_CACHE && k !== EMOJI_CACHE)
+            .filter((k) => k !== CACHE && k !== SPELL_CACHE && k !== EMOJI_CACHE && k !== LAZY_CACHE)
             .map((k) => caches.delete(k))
         )
       )
@@ -167,12 +210,39 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
+  const url = new URL(req.url);
+
+  // Android Web Share Target (manifest.webmanifest): receive shared photos,
+  // videos, audio, files, or text via POST multipart/form-data, stash them in
+  // the dedicated share DB, and redirect to GET ./?share=1.
+  if (req.method === "POST" && url.origin === location.origin && url.searchParams.get("share") === "1") {
+    event.respondWith(
+      (async () => {
+        try {
+          const form = await req.formData();
+          const title = String(form.get("title") || "");
+          const text = String(form.get("text") || "");
+          const sharedUrl = String(form.get("url") || "");
+          const files = form
+            .getAll("files")
+            .filter((entry) => entry instanceof File && entry.size > 0);
+          if (files.length > 0 || title || text || sharedUrl) {
+            await saveSharedPayload({ title, text, url: sharedUrl, files });
+          }
+        } catch (err) {
+          console.log("[vrtti sw] share_target failed:", err);
+        }
+        return Response.redirect("./?share=1", 303);
+      })()
+    );
+    return;
+  }
+
   // Both early returns hand the request straight to the network, and both are
   // load-bearing for sync (architecture.md §13.6): the API lives on another
   // origin, its pushes are POST and DELETE, and a cached /api/changes page
   // would replay the same rows for ever. Never widen this handler to them.
   if (req.method !== "GET") return;
-  const url = new URL(req.url);
   if (url.origin !== location.origin) return;
   // The app's update check asks the network which build is live
   // (checkForUpdate in js/model/capabilities.js). The cache below matches
@@ -193,15 +263,16 @@ self.addEventListener("fetch", (event) => {
           .match("./vendor/dictionary-cs/index.dic.txt")
           .then((dic) => dic || fetch("./vendor/dictionary-cs/index.dic.txt"));
       }
-      // First sighting of this emoji: fetch it and keep it, so it works
-      // offline from now on.
-      if (url.pathname.includes(EMOJI_PATH)) {
+      // First sighting of this emoji or lazy media library: fetch and keep it
+      // so it works offline from now on.
+      if (url.pathname.includes(EMOJI_PATH) || url.pathname.includes(LAZY_PATH)) {
+        const targetCache = url.pathname.includes(LAZY_PATH) ? LAZY_CACHE : EMOJI_CACHE;
         return fetch(req).then((res) => {
           if (res.ok) {
             const copy = res.clone();
             // waitUntil, or the worker may stop before the write lands.
             event.waitUntil(
-              caches.open(EMOJI_CACHE).then((cache) => cache.put(req, copy))
+              caches.open(targetCache).then((cache) => cache.put(req, copy))
             );
           }
           return res;

@@ -36,6 +36,10 @@ export const desktopVersion =
 export const canReveal =
   isDesktop && /** @type {any} */ (window).vrttiDesktop?.reveal === true;
 
+// "Open in default app" on desktop attachment tiles needs `disk_open_default`.
+export const canOpenDefault =
+  isDesktop && /** @type {any} */ (window).vrttiDesktop?.openDefault === true;
+
 // Unified in-app desktop updater bridge (`shell_check_update`,
 // `shell_install_update`, and `shell.updateState` events). Older shell builds
 // lack it and continue using their native dialog until updated once.
@@ -151,6 +155,7 @@ export async function clearAppCachesForReload() {
     if (
       name.startsWith("vrtti-") &&
       name !== "vrtti-emoji" &&
+      name !== "vrtti-lazy" &&
       !name.startsWith("vrtti-spell-")
     ) {
       await caches.delete(name);

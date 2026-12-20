@@ -159,6 +159,7 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
         <ul>
           <li>Saving a scratch note to disk is optional. Once linked, the file on disk holds the text and IndexedDB keeps only a pointer to it.</li>
           <li>An unsynced file saves as plain text (such as <code>note.md</code>) unless you encrypt it. On desktop, each synced space can store its notes in <b>App storage only</b>, a <b>Folder, plain files</b> (<code>.md</code>, encrypted on the wire), or a <b>Folder, encrypted files</b> (<code>.md.age</code>).</li>
+          <li>When a note has attachments (pictures, short videos, voice memos, or files), the note text stays plain Markdown with no embedded file links. In a desktop space folder, attachments sit in a sibling folder with the same stem (<code>trip.md</code> + <code>trip/</code>).</li>
           <li>Changes made by <code>git</code> or another editor appear automatically when the window gets focus.</li>
           <li>The first window is your scratchpad. In the desktop app, opening a folder gives that folder its own window, so project trees stay separate from scratch notes.</li>
         </ul>
@@ -298,8 +299,8 @@ figcaption { font-size: 0.88rem; color: var(--muted); max-width: 80ch; }
   <section id="boundaries">
     <h2>7. What the server sees and security boundaries</h2>
     <ul>
-      <li><b>Metadata visible to the server:</b> note UUIDs, space names, ciphertext byte sizes, timestamps, which device pushed each revision, space member lists, the signed device directory (which device vouches for which), and the <code>keyring</code> directory of friendly device names (which grants no access).</li>
-      <li><b>Metadata hidden from the server:</b> note text, note titles and first lines, syntax language, spellcheck switches, and whether a note uses the 4-digit PIN lock (all sealed inside <code>age</code>).</li>
+      <li><b>Metadata visible to the server:</b> note UUIDs, space names, ciphertext byte sizes, timestamps, which device pushed each revision, space member lists, random 32-character attachment blob IDs and blob sizes, the signed device directory (which device vouches for which), and the <code>keyring</code> directory of friendly device names (which grants no access).</li>
+      <li><b>Metadata hidden from the server:</b> note text, note titles and first lines, syntax language, spellcheck switches, whether a note uses the 4-digit PIN lock, and every attachment's filename, media type, dimensions, duration, and per-file AES-256-GCM key (all sealed inside <code>age</code>).</li>
       <li><b>Compromised device scope:</b> a device that someone takes over can read and modify the spaces it belongs to, and cannot read or modify other spaces.</li>
       <li><b>Log truncation and past copies:</b> the server cannot forge or reorder signed space-log entries, though a hostile server can hide the newest entries of a log. Removing a device stops it from reading future revisions; it keeps copies it already downloaded.</li>
     </ul>

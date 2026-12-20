@@ -22,7 +22,7 @@ use serde_json::Value;
 use tauri::menu::{
     CheckMenuItem, CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, Submenu, SubmenuBuilder,
 };
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri::{
     AppHandle, DragDropEvent, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
@@ -39,15 +39,19 @@ const MAIN: &str = "main";
 /// (app/js/commands/registry.js). The menu handler forwards them verbatim and
 /// never knows what a command does, so a new chord is one line here and one
 /// command on the page side. `CmdOrCtrl` gives Cmd on macOS and Ctrl elsewhere.
-const CHORDS: [(&str, &str, &str); 5] = [
+const CHORDS: [(&str, &str, &str); 6] = [
     ("buffer.new", "New", "CmdOrCtrl+N"),
     ("workspace.new", "New Window", "CmdOrCtrl+Shift+N"),
     ("buffer.save", "Save", "CmdOrCtrl+S"),
     // No "Save As…": a static shell label promises an untracked copy, while a
     // file-backed note in vrtti moves its single file link via the row menu.
+    ("attach.pick", "Attach File…", "CmdOrCtrl+Shift+A"),
     ("buffer.close", "Close", "CmdOrCtrl+W"),
     ("search.inFiles", "Find in Files…", "CmdOrCtrl+Shift+F"),
 ];
+
+/// File > Record Voice Memo: no accelerator because voice capture is occasional on desktop.
+const FILE_RECORD_VOICE: (&str, &str) = ("attach.record", "Record Voice Memo");
 
 /// Edit menu, id and label: Edit > Line, Edit > Convert Case, and Sort Lines
 /// at the top. The ids are the page's command ids too (app/js/editor/
@@ -75,6 +79,7 @@ const EDIT_SORT: (&str, &str) = ("edit.sortLines", "Sort Lines");
 /// A menu id the page runs as a command, in the focused window.
 fn is_page_command(id: &str) -> bool {
     CHORDS.iter().any(|(chord, _, _)| *chord == id)
+        || id == FILE_RECORD_VOICE.0
         || EDIT_LINE
             .iter()
             .chain(EDIT_CASE.iter())
@@ -177,9 +182,13 @@ pub fn run() {
             disk::disk_read,
             disk::disk_read_bytes,
             disk::disk_write,
+            disk::disk_write_bytes,
+            disk::disk_mkdir,
             disk::disk_rename,
             disk::disk_remove,
+            disk::disk_remove_dir,
             disk::disk_reveal,
+            disk::disk_open_default,
             disk::disk_prune,
             bigfile::bigfile_open,
             bigfile::bigfile_cancel,
@@ -350,6 +359,9 @@ fn desktop_marker_js(platform: &str, version: &str, hostname: &str) -> String {
         // This shell has the native Rust large-file piece-table engine
         // (bigfile_* commands and bigfile.progress events).
         "largeFiles": true,
+        // This shell has disk_open_default, disk_write_bytes, disk_mkdir, and disk_remove_dir.
+        "openDefault": true,
+        "dirOps": true,
     });
     format!("window.vrttiDesktop = {desktop};\n{}", debug::RECORDER_JS)
 }
@@ -396,6 +408,12 @@ fn open_workspace_window<R: Runtime>(app: &AppHandle<R>, ws: &str) -> tauri::Res
         // menu bar in the window.
         .theme(Some(tauri::Theme::Dark))
         .initialization_script(marker)
+        // WebKitGTK denies media permission requests by default on Linux; allow microphone
+        // capture so File > Record Voice Memo works on Linux as well as Windows and macOS.
+        .on_permission_request(|_, kind| match kind {
+            PermissionKind::Microphone => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        })
         // A new page load means a page without listeners until it says so,
         // or until the fallback decides it is an old page that never will.
         .on_page_load(|window, payload| match payload.event() {
@@ -770,6 +788,11 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             .accelerator(accelerator)
             .build(app)?;
         file = file.item(&item);
+        if id == "attach.pick" {
+            let record = MenuItemBuilder::with_id(FILE_RECORD_VOICE.0, FILE_RECORD_VOICE.1)
+                .build(app)?;
+            file = file.item(&record);
+        }
     }
     let close_window = MenuItemBuilder::with_id(CLOSE_WINDOW, "Close Window")
         .accelerator("CmdOrCtrl+Shift+W")

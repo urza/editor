@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+    <PackageReference Include="tusdotnet" Version="2.12.0" />
   </ItemGroup>
 
 </Project>

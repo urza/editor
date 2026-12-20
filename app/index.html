@@ -259,10 +259,15 @@
 <link rel="modulepreload" href="./js/ui/history.js">
 <link rel="modulepreload" href="./js/ui/modelprompt.js">
 <link rel="modulepreload" href="./js/ui/pin.js">
+<link rel="modulepreload" href="./js/ui/media.js">
+<link rel="modulepreload" href="./js/ui/attachsheet.js">
+<link rel="modulepreload" href="./js/files/crypto.js">
 <link rel="modulepreload" href="./js/model/backup.js">
+<link rel="modulepreload" href="./js/files/store.js">
 <link rel="modulepreload" href="./js/editor/lang.js">
 <link rel="modulepreload" href="./js/model/lifecycle.js">
 <link rel="modulepreload" href="./js/model/spacefiles.js">
+<link rel="modulepreload" href="./js/files/tus.js">
 <link rel="modulepreload" href="./js/crypto/sign.js">
 <link rel="modulepreload" href="./vendor/age-encryption/index.js">
 <link rel="modulepreload" href="./js/crypto/unlock.js">
@@ -290,6 +295,10 @@
 <link rel="modulepreload" href="./js/model/preview.js">
 <link rel="modulepreload" href="./js/ui/statustext.js">
 <link rel="modulepreload" href="./js/storage/largefile-native.js">
+<link rel="modulepreload" href="./js/ui/gallery.js">
+<link rel="modulepreload" href="./js/ui/voice.js">
+<link rel="modulepreload" href="./js/ui/recorder.js">
+<link rel="modulepreload" href="./js/files/prepare.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lang-javascript/index.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lang-html/index.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lang-css/index.js">
@@ -314,6 +323,7 @@
 <link rel="modulepreload" href="./vendor/@codemirror/lang-markdown/index.js">
 <link rel="modulepreload" href="./js/storage/largefile-worker.js">
 <link rel="modulepreload" href="./js/ui/icons.js">
+<link rel="modulepreload" href="./js/files/media-meta.js">
 <link rel="modulepreload" href="./vendor/@lezer/javascript/index.js">
 <link rel="modulepreload" href="./vendor/@codemirror/autocomplete/index.js">
 <link rel="modulepreload" href="./vendor/@lezer/html/index.js">
@@ -521,6 +531,12 @@
          by app.css on narrow screens only; a docked sidebar needs no scrim. -->
     <div id="sidebar-scrim"></div>
     <main id="editor-host">
+      <!-- Single scroll pane holding #note-media above CodeMirror line 1 when a
+           note has attachments (or an active voice recording). On text-only notes
+           #note-media stays hidden and .cm-editor keeps its native 100% height. -->
+      <div id="editor-pane">
+        <div id="note-media" hidden></div>
+      </div>
       <!-- The way back when the sidebar is collapsed. Floats over the top-left
            corner of the editor; app.css shows it only in that state. -->
       <button id="sidebar-open" type="button" title="Show sidebar (Alt+B)"
@@ -529,16 +545,14 @@
            the drawer. app.css shows it under the drawer breakpoint only;
            ui/newbutton.js hides it while the on-screen keyboard is up.
            In phone mode (html.phone) it is the thumb button instead: a tap
-           shows the three round buttons below. The two icons are its signs
+           shows the four round buttons below. The two icons are its signs
            there, closed and open; app.css shows them in phone mode only and
            hides the "+" by its font size. The "+" stays a bare text node and
            the icons follow it with no space between, so the button outside
            phone mode is laid out exactly as it was before the icons came. -->
       <button id="new-fab" type="button" title="New buffer" aria-label="New buffer">+<svg class="thumb-icon fab-menu" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.75 4.25h10.5M2.75 8h10.5M2.75 11.75h10.5"/></svg><svg class="thumb-icon fab-close" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
-      <!-- The notices of the status bar ("copied", "encrypt failed") for phone
-           mode, which has no status bar. ui/statusbar.js writes every notice
-           here as well as to the save slot, and app.css shows this element
-           in phone mode only. -->
+      <!-- Notices (status bar notices on phone mode, and actionable Undo toasts
+           on both desktop and phone). ui/statusbar.js owns its contents. -->
       <div id="notice" role="status" hidden></div>
       <!-- The round buttons of phone mode (ui/thumb.js, architecture.md §9).
            Hidden here and outside phone mode by app.css. The scrim dims the
@@ -549,12 +563,15 @@
            Inline for the reason given at #open-actions. The gear is a ring
            with eight short, thick strokes for teeth (.icon-gear-teeth), shared
            with #bar-settings in the desktop sidebar bottom bar.
-           The middle button holds two icons, and app.css shows one: the list
+           The list button holds two icons, and app.css shows one: the list
            on a note, the arrow back on the note list. -->
       <div id="thumb-scrim" hidden></div>
       <div id="thumb-menu" hidden>
         <button id="thumb-new" type="button" title="New note" aria-label="New note">
           <svg class="thumb-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg>
+        </button>
+        <button id="thumb-attach" type="button" title="Attach" aria-label="Attach">
+          <svg class="thumb-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M10.8 4.4L5.6 9.6a1.9 1.9 0 0 0 2.7 2.7l5.5-5.5a3.2 3.2 0 0 0-4.5-4.5L3.6 8a4.5 4.5 0 0 0 6.4 6.4l4.5-4.5"/></svg>
         </button>
         <button id="thumb-list" type="button" title="Note list" aria-label="Note list">
           <svg class="thumb-icon thumb-icon-list" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5.75 4.25h7.5M5.75 8h7.5M5.75 11.75h7.5"/><path class="thumb-icon-dots" d="M2.75 4.25h.01M2.75 8h.01M2.75 11.75h.01"/></svg>
@@ -564,6 +581,9 @@
           <svg class="thumb-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="4.25"/><circle cx="8" cy="8" r="1.5"/><path class="icon-gear-teeth" d="M12.6 8h2M3.4 8h-2M8 12.6v2M8 3.4v-2M11.25 11.25l1.42 1.42M4.75 11.25l-1.42 1.42M4.75 4.75L3.33 3.33M11.25 4.75l1.42-1.42"/></svg>
         </button>
       </div>
+      <!-- Phone thumb-zone Attach bottom sheet (ui/attachsheet.js). -->
+      <div id="attach-sheet-scrim" hidden></div>
+      <div id="attach-sheet" role="dialog" aria-label="Attach" hidden></div>
       <!-- Overlay over the editor, filled by ui/settings.js from its item list.
            It sits inside #editor-host so it covers exactly the editor area and
            leaves the sidebar usable; the narrow media query in app.css switches

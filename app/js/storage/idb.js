@@ -107,6 +107,33 @@
  */
 
 /**
+ * One attachment entry on `BufferRecord.files` and `SealedMeta.files`.
+ * @typedef {Object} AttachmentMeta
+ * @property {string} id          32-char lowercase hex (128-bit random)
+ * @property {string} key         base64url 256-bit AES-GCM key
+ * @property {string} name        Original/display filename (e.g. "IMG_4821.jpg")
+ * @property {string} type        MIME type (e.g. "image/jpeg", "video/mp4", "audio/webm")
+ * @property {number} size        Plaintext byte size of the prepared file
+ * @property {number} [w]         Width in pixels (pictures and videos)
+ * @property {number} [h]         Height in pixels (pictures and videos)
+ * @property {number} [ms]        Duration in milliseconds (videos and voice memos)
+ * @property {string} [peaks]     48-char base-36 waveform (voice memos only)
+ * @property {string} [thumb]     32-char lowercase hex blob id of 400 px JPEG thumbnail
+ * @property {string} [thumbKey]  base64url 256-bit AES-GCM key for thumbnail
+ * @property {number} [thumbSize] Plaintext byte size of thumbnail
+ * @property {string} [diskName]  Local-only (never synced): filename inside sibling `<stem>/` folder
+ */
+
+/**
+ * One encrypted blob stored in the `files` IndexedDB object store.
+ * @typedef {Object} FileBlobRecord
+ * @property {string} id
+ * @property {ArrayBuffer} bytes  Encrypted ciphertext (`IV (12) || ciphertext || tag (16)`)
+ * @property {boolean} onServer
+ * @property {string} [tusUrl]    Resumable tus upload URL while upload is in progress
+ */
+
+/**
  * @typedef {Object} BufferRecord
  * @property {string} id
  * @property {string} [content]  The body, opaque to this layer (plaintext or
@@ -165,6 +192,8 @@
  * @property {{ kind: 'space' | 'custom', handleId?: string, name: string, path?: string, form?: 'plain' | 'enc' }} [trashedFile]
  *                            Saved when Move to trash deletes a disk file so
  *                            Restore can write the file back.
+ * @property {AttachmentMeta[]} [files]  Ordered attachments for this note; pure
+ *                            note text stays in `content` or the disk file.
  */
 
 /**
@@ -209,8 +238,8 @@
 import { reviveHandle } from "./native.js";
 
 const DB_NAME = "vrtti";
-// v8 adds KEYS, nothing else: no record changes.
-const DB_VERSION = 8;
+// v9 adds FILES for encrypted attachment and thumbnail blobs; no record migration.
+const DB_VERSION = 9;
 const STORE = "buffers";
 const HANDLES = "handles";
 const SETTINGS = "settings";
@@ -218,6 +247,8 @@ const WORKSPACES = "workspaces";
 const REMOTE = "remote";
 // Settings that hold a CryptoKey (see getSetting). No key path, on purpose.
 const KEYS = "keys";
+// Encrypted attachment and thumbnail blobs keyed by 32-char lowercase hex id.
+const FILES = "files";
 export const MAIN_WORKSPACE = "main";
 // Where v3 kept the active buffer. v4 moves it into the main workspace
 // record; the migration reads the key once and deletes it.
@@ -264,6 +295,9 @@ export function openDb() {
           // No keyPath: the one thing that makes a CryptoKey storable in
           // WebKit (see getSetting). Do not "align" it with the others.
           db.createObjectStore(KEYS);
+        }
+        if (!db.objectStoreNames.contains(FILES)) {
+          db.createObjectStore(FILES, { keyPath: "id" });
         }
         const tx = req.transaction;
         const old = event.oldVersion;
@@ -712,6 +746,92 @@ export async function deleteSetting(key) {
   const tx = db.transaction([SETTINGS, KEYS], "readwrite");
   tx.objectStore(SETTINGS).delete(key);
   tx.objectStore(KEYS).delete(key);
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** @param {string} id @returns {Promise<FileBlobRecord | undefined>} */
+export async function getFileBlob(id) {
+  const db = await openDb();
+  return request(db.transaction(FILES, "readonly").objectStore(FILES).get(id));
+}
+
+/**
+ * Existence check without reading the blob's ArrayBuffer into memory.
+ * @param {string} id @returns {Promise<boolean>}
+ */
+export async function hasFileBlob(id) {
+  const db = await openDb();
+  const count = await request(db.transaction(FILES, "readonly").objectStore(FILES).count(id));
+  return count > 0;
+}
+
+/**
+ * Keys-only scan for local orphan cleanup so megabytes of blobs stay untouched.
+ * @returns {Promise<string[]>}
+ */
+export async function getAllFileBlobIds() {
+  const db = await openDb();
+  return request(db.transaction(FILES, "readonly").objectStore(FILES).getAllKeys());
+}
+
+/** @param {FileBlobRecord} record @returns {Promise<FileBlobRecord>} */
+export async function putFileBlob(record) {
+  const db = await openDb();
+  const tx = db.transaction(FILES, "readwrite");
+  tx.objectStore(FILES).put(record);
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(record);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/**
+ * Patch `onServer` or `tusUrl` on an existing blob row inside one transaction.
+ * @param {string} id
+ * @param {{ onServer?: boolean, tusUrl?: string | null }} patch
+ */
+export async function updateFileBlobMeta(id, patch) {
+  const db = await openDb();
+  const tx = db.transaction(FILES, "readwrite");
+  const store = tx.objectStore(FILES);
+  const existing = await request(store.get(id));
+  if (existing) {
+    if (patch.onServer !== undefined) existing.onServer = patch.onServer;
+    if (patch.tusUrl === null) delete existing.tusUrl;
+    else if (patch.tusUrl !== undefined) existing.tusUrl = patch.tusUrl;
+    store.put(existing);
+  }
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** @param {string} id */
+export async function deleteFileBlob(id) {
+  const db = await openDb();
+  const tx = db.transaction(FILES, "readwrite");
+  tx.objectStore(FILES).delete(id);
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** @param {string[]} ids */
+export async function deleteFileBlobs(ids) {
+  if (!ids.length) return;
+  const db = await openDb();
+  const tx = db.transaction(FILES, "readwrite");
+  const store = tx.objectStore(FILES);
+  for (const id of ids) store.delete(id);
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve(undefined);
     tx.onerror = () => reject(tx.error);

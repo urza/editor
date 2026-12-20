@@ -1,0 +1,23 @@
+Change: Notes can hold pictures, short videos, voice memos, and general files alongside plain text, with end-to-end encryption, tus upload, phone thumb capture, and desktop space-folder pairing.
+Preconditions: Running vrtti web app and a configured Vrtti.Server sync backend with two connected devices in a shared space ("personal"), plus one browser context emulated as a phone (390x844 touch).
+User Flow:
+1. Open vrtti on desktop with a fresh text-only note. Confirm there are no attachment controls in the sidebar header, editor corners, or status bar, and no paperclip marker on the text-only row.
+2. Paste an image into the open note and attach a PDF file from the note row menu ("Attach file..."). Type text, select all (Ctrl+A), and press Backspace.
+3. Add 70 lines of text and scroll down inside the note. Scroll back up, click the picture tile to open the full-screen image viewer, then press Escape.
+4. Click the attachment action menu on the PDF row, choose Remove, and click Undo on the toast.
+5. Create a synced note in space "personal" on Device A with a picture and PDF attached and sync. On Device B, set Settings > Storage > "Download files" to "When I tap", sync, open the pulled note, observe the thumbnail and download size pill, and tap the picture tile to view full resolution.
+6. Open vrtti in phone mode, tap the bottom-right menu button, verify all four round arc buttons (New, Attach, Note list, Settings) do not overlap, and tap Attach to open the bottom sheet (Camera, Photos, Voice memo, Paste media, File).
+7. Attach 8 pictures and 1 PDF to a note in phone mode, open the note list, verify the media strip shows 4 thumbnails, 3 stacked thumbnails, a +1 count, and a PDF chip. Toggle Settings > Appearance > "Pictures in the note list" off and return to the note list.
+Expected Result:
+- Text-only notes keep zero attachment chrome.
+- Pasted/attached files render above line 1 without inserting any markdown links into the note text; a media-only note shows a fallback title (such as "1 picture") and stays in Recent when closed instead of being discarded as empty.
+- Selecting all text and pressing Backspace clears only text and never removes attachments.
+- The attachment gallery scrolls off the top together with line 1 on long notes.
+- Full-screen image viewer opens full resolution and closes on Escape; Remove + Undo restores the removed file.
+- Synced attachments upload as encrypted blobs via /api/tus and pull on Device B; under "When I tap", thumbnails load immediately with a download size pill and full images decrypt on tap.
+- Phone mode shows the 4-button arc, thumb-zone Attach sheet, and note-list thumbnail strip (or compact attachment count chip when "Pictures in the note list" is off).
+Edge Cases:
+- Locking a note with a PIN hides both its text preview and its phone note-list thumbnail strip until unlocked.
+- Dropping a plain text/code file opens it as a note, while dropping a binary/media file attaches it to the open note.
+- On a desktop space folder, renaming or trashing a note with attachments renames or deletes its sibling attachment folder together with the .md file.
+- Connecting to an older server without files support warns the user and keeps text sync working.

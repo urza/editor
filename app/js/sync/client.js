@@ -22,6 +22,8 @@ import { KEYRING_ID, KEYRING_SPACE, SETTINGS_ID } from "../model/docs.js";
 import { isSystemRecord } from "../model/lifecycle.js";
 import { hasDisk, isDesktop } from "../model/capabilities.js";
 import { LIMITS, isNoAnswer, limitSignal } from "../model/timelimit.js";
+import { configureFileStore, ensureNoteBlobsUploaded } from "../files/store.js";
+import { uploadBlobTus } from "../files/tus.js";
 import { entryKey } from "../crypto/keyring.js";
 import { sha256Hex } from "../crypto/sign.js";
 import {
@@ -229,6 +231,10 @@ export function createSyncClient({ store, keyring }) {
   const sent = new Set();
   /** The server has no /api/introductions (an older build). */
   let directoryMissing = false;
+  /** Whether `/api/version` reported `files: true` for the current server URL. @type {boolean | null} */
+  let serverFilesSupport = null;
+  let serverFilesSupportUrl = "";
+  let oldServerFilesNoticed = false;
   /**
    * The server refused the shared settings record (an older build, §29).
    * Until the next start of the app the record is not pushed again: without
@@ -385,6 +391,108 @@ export function createSyncClient({ store, keyring }) {
         : "server error " + res.status;
     return new SyncError(message, res.status);
   }
+
+  // ---- Attachment blob transfer & server capability -----------------------
+
+  /**
+   * Check `GET /api/version` once per server URL to learn whether the server
+   * supports attachments (`files: true`). Returns null on network errors so a
+   * later round retries.
+   * @returns {Promise<boolean | null>}
+   */
+  async function checkFilesSupport() {
+    if (!isConfigured() || !config?.url) return null;
+    if (serverFilesSupport !== null && serverFilesSupportUrl === config.url) {
+      return serverFilesSupport;
+    }
+    try {
+      const res = await request("/api/version", { token: null, limit: LIMITS.probe });
+      if (!res.ok) return null;
+      const body = await res.json().catch(() => null);
+      serverFilesSupport = Boolean(body && body.files === true);
+      serverFilesSupportUrl = config.url;
+      return serverFilesSupport;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Download one encrypted blob from `GET /api/files/{id}` with optional progress.
+   * @param {string} id
+   * @param {(fraction: number) => void} [onProgress]
+   * @returns {Promise<ArrayBuffer>}
+   */
+  async function downloadFileBlob(id, onProgress) {
+    if (!isConfigured() || !config?.url || !config?.token) {
+      throw new SyncError("sync is not configured");
+    }
+    const res = await fetch(config.url + "/api/files/" + encodeURIComponent(id), {
+      method: "GET",
+      headers: { Authorization: "Bearer " + config.token },
+      cache: "force-cache",
+    });
+    if (!res.ok) throw httpError(res);
+    const total = Number(res.headers.get("content-length") || 0);
+    if (!onProgress || !res.body || !total) {
+      const buf = await res.arrayBuffer();
+      onProgress?.(1);
+      return buf;
+    }
+    const reader = res.body.getReader();
+    /** @type {Uint8Array[]} */
+    const chunks = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        onProgress(Math.min(1, received / total));
+      }
+    }
+    const out = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    onProgress(1);
+    return out.buffer;
+  }
+
+  /**
+   * Upload one encrypted blob to `/api/tus` using the lazy-loaded tus client.
+   * @param {{
+   *   id: string,
+   *   bytes: ArrayBuffer,
+   *   tusUrl?: string,
+   *   onTusUrl?: (url: string | null) => void,
+   *   onProgress?: (fraction: number) => void,
+   * }} opts
+   */
+  async function uploadFileBlob(opts) {
+    if (!isConfigured() || !config?.url || !config?.token) {
+      throw new SyncError("sync is not configured");
+    }
+    await uploadBlobTus({
+      url: config.url,
+      token: config.token,
+      id: opts.id,
+      bytes: opts.bytes,
+      tusUrl: opts.tusUrl,
+      onTusUrl: opts.onTusUrl,
+      onProgress: opts.onProgress,
+    });
+  }
+
+  configureFileStore({
+    download: downloadFileBlob,
+    upload: uploadFileBlob,
+    spaceDir: store.spaceDirHandle,
+    spaceStorage: storageOf,
+  });
 
   // ---- Spaces (architecture.md §27) ---------------------------------------
 
@@ -1369,9 +1477,27 @@ export function createSyncClient({ store, keyring }) {
    *   back with no current revision (the document has no rows at all).
    */
   async function pushOne(record, attach = false) {
+    if (!record.sync?.tombstone && !isSystemRecord(record) && record.files?.length) {
+      const supported = await checkFilesSupport();
+      if (supported === false) {
+        if (!oldServerFilesNoticed) {
+          oldServerFilesNoticed = true;
+          events.dispatchEvent(
+            new CustomEvent("notice", {
+              detail: { kind: "files-unsupported" },
+            })
+          );
+        }
+        return;
+      }
+      await ensureNoteBlobsUploaded(record);
+    }
+
     let prepared;
     try {
-      prepared = await store.pushPayload(record);
+      prepared = await store.pushPayload(record, {
+        includeFilesMeta: serverFilesSupport === true,
+      });
     } catch (err) {
       // A file-backed body that cannot be read this round (§23): skip it.
       // The record stays dirty, and the next round tries again.
@@ -1562,6 +1688,9 @@ export function createSyncClient({ store, keyring }) {
         do {
           queued = false;
           setStatus({ state: "syncing", lastSyncAt });
+          if (serverFilesSupport === null || serverFilesSupportUrl !== (config?.url ?? "")) {
+            await checkFilesSupport();
+          }
           const joined = await checkJoinReply();
           await ensureKeyringSynced();
           // The directory before the logs: adopt() trusts the known devices,
@@ -1647,6 +1776,9 @@ export function createSyncClient({ store, keyring }) {
       sent.clear();
       directoryMissing = false;
       settingsRefused = false;
+      serverFilesSupport = null;
+      serverFilesSupportUrl = "";
+      oldServerFilesNoticed = false;
     }
     config = next;
     if (next) await putSetting(CONFIG_KEY, next);
@@ -2349,6 +2481,12 @@ export function createSyncClient({ store, keyring }) {
     get isConfigured() {
       return isConfigured();
     },
+    get supportsFiles() {
+      return serverFilesSupport;
+    },
+    checkFilesSupport,
+    downloadFileBlob,
+    uploadFileBlob,
     get needsUpgrade() {
       return needsUpgrade();
     },

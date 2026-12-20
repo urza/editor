@@ -4319,3 +4319,39 @@ The sync server, SQLite tables, HTTP endpoints, and wire format stay unchanged.
 - Once ready, `editor/largeview.js` drives the existing `EditorView` with a lean state (real global line numbers, Mariana theme, word wrap, zero syntax/spellcheck/twemoji overhead), seamless scroll and caret edge-sliding, a full-file virtual scrollbar (`#largefile-scrollbar`) on desktop, off-main-thread `Ctrl+F`/`Ctrl+H` Find & Replace with synchronous local match highlights, `Ctrl+G` Go to Line/Percent/Offset, and a compact single-row touch control bar (`#largefile-bar`) on phones.
 - Large desktop files use a 2.5 s idle save debounce plus immediate `Ctrl+S` and tab-close/window-flush saves; `comparePass()` compares mtime only and reloads cleanly or raises a conflict bar without cloning megabytes into IndexedDB.
 - Supporting hot-path fixes also protect normal large notes: `firstLineTitle` and `firstLineTitleFromDoc` bound their slice so giant first lines never copy megabytes on keystrokes; `ui/statusbar.js` skips synchronous word counting above 1 MB (showing size instead); and `ui/search.js` skips open large-file tabs and caps hit row tooltips to the preview snippet.
+
+## 34. Note attachments: pictures, videos, voice memos, and files (2026-12-20)
+
+### Data model and pure note text (`storage/idb.js`, `model/docs.js`, `files/crypto.js`)
+
+- Attachments live on `BufferRecord.files` and inside the age-encrypted `SealedMeta.files` array (`{ id, key, name, type, size, w?, h?, ms?, peaks?, thumb?, thumbKey?, thumbSize? }`). Note `.md` text never carries attachment links or markdown image lines.
+- A note is non-empty when `record.files?.length > 0`. When a note has no user title and no text, `titleOf()` derives a plain fallback label (`"1 picture"`, `"3 pictures"`, `"Voice memo"`, `"2 files"`).
+- Each attachment blob (and each optional `400 px` JPEG thumbnail blob) gets a random 128-bit hex `id` and its own random 256-bit AES-GCM `key` (base64url) sealed inside `SealedMeta.files`. Ciphertext layout is `IV (12 bytes) || ciphertext || tag (16 bytes)`.
+
+### Server blob store and tus uploads (`server/Vrtti.Server/Files.cs`, `Db.cs`, `Sealed.cs`, `Revisions.cs`, `Program.cs`)
+
+- `tusdotnet` serves resumable chunked uploads at `/api/tus` (accepting base64 `file_id` metadata, 50 MB + 64 KB ceiling, no `CreationDeferLength`, 24-hour sliding expiration). On completion, `FileStore` atomically moves the blob into `files/{id}`, clears sidecars, and records a row in SQLite `files`.
+- `GET /api/files/{id}` streams ciphertext directly from disk with `Cache-Control: private, max-age=31536000, immutable`. Auth middleware closes the SQLite connection immediately for `/api/tus` and `/api/files` so long uploads and downloads never hold DB connections open.
+- `meta.files` carries an optional plaintext array of 32-char lowercase hex blob IDs alongside `meta.sealed`. `POST /api/docs/{id}/revisions` updates `doc_files` inside the same transaction so daily cleanup can reap unreferenced blobs after 30 days (matching Trash retention) and unattached orphan uploads after 24 hours.
+- `GET /api/version` advertises `{ build, files: true }`. Clients skip `meta.files` on older servers and surface a notice instead of failing text sync.
+
+### Client storage, sync policy, and desktop space folders (`files/store.js`, `files/tus.js`, `sync/client.js`, `model/folders.js`, `model/backup.js`, `src-tauri/src/disk.rs`)
+
+- IndexedDB v9 adds a `files` object store (`{ id, bytes, size, onServer, tusUrl, updatedAt }`). Phones keep all full blobs locally with no automatic eviction; orphan blobs are pruned on startup and permanent delete.
+- Lazy-loaded `app/vendor/lazy/tus.min.js` and `app/vendor/lazy/mediabunny.min.js` are excluded from the install precache (`tools/gen_sw.py`) and cached on first use in `vrtti-lazy` (`app/sw.js`).
+- Before pushing a dirty note, `sync/client.js` uploads pending thumbnails and full blobs via tus. After pulling a revision, missing thumbnails download immediately while full blobs follow the per-device `Download files` setting (`Always`, `On Wi-Fi only` where `navigator.connection.type` exists, or `When I tap` with an inline `↓ <size>` pill).
+- Desktop space folders store attachments in a sibling folder matching the note stem (`trip.md` + `trip/`), with human filenames (`-2`, `-3` collision suffixes) in `folder-plain` and encrypted blob IDs in `folder-enc`; thumbnails stay in IndexedDB only and uploaded full blobs drop from IndexedDB once written to disk. Rename, move, trash, and restore keep the `.md` file and `<stem>/` folder paired via `disk_mkdir`, `disk_write_bytes`, `disk_remove_dir`, and `disk_open_default`.
+- `Open folder` (`model/folders.js`) pairs `<stem>.md` with sibling `<stem>/`, hides the paired folder from the sidebar tree, and displays its media read-only inside the note. Space backup (`model/backup.js`) exports locally available attachments into `<stem>/` folders.
+
+### On-device media preparation (`files/prepare.js`, `files/media-meta.js`)
+
+- Pictures resize to at most `2500 px` on the long edge (preserving EXIF orientation/dates/GPS via `media-meta.js`), convert non-universal formats (HEIC, AVIF, BMP, TIFF) to JPEG, and emit a `400 px` JPEG thumbnail.
+- Videos over `2 MB` compress sequentially via lazy-loaded `mediabunny` + browser WebCodecs into upright `720p` H.264 MP4 (`1.5 Mbps`, 30 fps cap, `fastStart`, AAC passthrough, preserved creation/GPS metadata, with `discardedTracks` fallback so audio is never dropped), capped at 5 minutes and `50 MB` post-compression. Per-device `Keep original pictures and videos` skips downscaling while keeping the `50 MB` cap and `400 px` thumbnail.
+
+### Note UI, voice memos, phone capture, and desktop hygiene (`ui/media.js`, `ui/gallery.js`, `ui/voice.js`, `ui/recorder.js`, `ui/attachsheet.js`, `ui/thumb.js`, `ui/sidebar.js`, `ui/statusbar.js`)
+
+- `#note-media` mounts inside `#editor-pane` directly above CodeMirror line 1 and scrolls off the top together with the note text. Text-only notes hide `#note-media` and keep native CodeMirror height and scrolling unchanged.
+- Text editing (`Ctrl+A`, `Backspace`) never affects attachments. Removing an attachment from a tile menu or the full-screen `gallery.js` viewer shows an actionable `Undo` toast (`#notice.has-action`).
+- Voice memos (`ui/recorder.js`, `ui/voice.js`) record up to 5 minutes (rejecting clips under 1 s as `"Too short"`) with a compact waveform recording bar and pill player; `src-tauri/src/lib.rs` grants Linux WebKitGTK microphone permission via `on_permission_request`.
+- Desktop adds zero permanent toolbar buttons: users attach via capture-phase `Ctrl+V`/`Cmd+V` media paste, drag-and-drop (plain text/code opens as note, media/binary attaches), native `File > Attach File…` (`CmdOrCtrl+Shift+A`) and `File > Record Voice Memo`, and the note `⋯` menu. Desktop sidebar rows show only a dim monochrome paperclip + count when a note has attachments.
+- Phone mode (`html.phone`) expands the thumb arc to 4 round buttons (`New`, `Attach`, `Note list / Back`, `Settings`), opens a thumb-zone Attach bottom sheet (`Camera`, `Photos`, `Voice memo`, `Paste media`, `File`), registers Android `share_target` (`manifest.webmanifest` + `sw.js` using a dedicated `vrtti-share` IndexedDB), and shows a phone note-list thumbnail strip (`4` flat + up to `3` stacked + `+N` + voice/file chips, hidden when PIN-locked, toggleable via `Pictures in the note list`).

@@ -5,7 +5,7 @@ description = "Desktop shell for the vrtti editor: a native window around the de
 authors = ["urza"]
 repository = "https://github.com/urza/editor"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.90"
 
 [lib]
 name = "vrtti_lib"
@@ -18,7 +18,9 @@ tauri-build = { version = "2.6.3", features = [] }
 # "devtools" keeps the web inspector in release builds. The spike
 # (desktop-wrapper-tauri-vs-wails.md §8) reads the console to see which chords
 # reach the page and by which path. Drop the feature once the spike is over.
-tauri = { version = "2.11.6", features = ["devtools"] }
+# 2.12+ provides WebviewWindowBuilder::on_permission_request so Linux WebKitGTK
+# can grant microphone capture for voice memos instead of denying by default.
+tauri = { version = "~2.12.7", features = ["devtools"] }
 # Debug > Copy spike report puts the report on the clipboard. This is the
 # first and so far only Tauri IPC the page origin may call (capabilities/).
 tauri-plugin-clipboard-manager = "2"

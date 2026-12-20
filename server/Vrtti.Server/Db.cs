@@ -7,6 +7,9 @@ public sealed class Db
 {
     readonly string _connectionString;
 
+    /// <summary>Directory that holds the SQLite database file and sibling blob directories.</summary>
+    public string DataDir { get; }
+
     public Db(string path)
     {
         var full = Path.GetFullPath(path);
@@ -15,6 +18,8 @@ public sealed class Db
         {
             Directory.CreateDirectory(dir);
         }
+
+        DataDir = string.IsNullOrEmpty(dir) ? Directory.GetCurrentDirectory() : dir;
 
         _connectionString = new SqliteConnectionStringBuilder
         {
@@ -184,6 +189,23 @@ public sealed class Db
               created  INTEGER NOT NULL,
               PRIMARY KEY (device, by)
             );
+
+            -- Encrypted attachment blobs stored on disk in files/<id>. unused_since is set
+            -- when no live doc_files row points to the blob and cleared if a note restores it.
+            CREATE TABLE IF NOT EXISTS files (
+              id           TEXT    PRIMARY KEY,
+              size         INTEGER NOT NULL,
+              created_at   INTEGER NOT NULL,
+              unused_since INTEGER
+            );
+
+            -- Active head references from each note to its encrypted attachment and thumbnail blobs.
+            CREATE TABLE IF NOT EXISTS doc_files (
+              doc_id  TEXT NOT NULL,
+              file_id TEXT NOT NULL,
+              PRIMARY KEY (doc_id, file_id)
+            );
+            CREATE INDEX IF NOT EXISTS doc_files_file ON doc_files(file_id);
             """);
     }
 

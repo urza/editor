@@ -484,6 +484,14 @@ fn resolve(root: &Root, rel: &str, must_exist: bool) -> Result<PathBuf, DiskErro
 /// The temp file goes into the destination directory, so the rename stays on
 /// one filesystem and cannot degrade into a copy.
 fn atomic_write(target: &Path, text: &str, expected_mtime: Option<f64>) -> Result<f64, DiskError> {
+    atomic_write_bytes(target, text.as_bytes(), expected_mtime)
+}
+
+fn atomic_write_bytes(
+    target: &Path,
+    bytes: &[u8],
+    expected_mtime: Option<f64>,
+) -> Result<f64, DiskError> {
     // Replace what the symlink points at, so the user's symlink survives the
     // save. `resolve` already proved the resolution stays inside the root.
     let target = match fs::symlink_metadata(target) {
@@ -512,7 +520,7 @@ fn atomic_write(target: &Path, text: &str, expected_mtime: Option<f64>) -> Resul
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
 
-    let result = write_then_rename(&temp, &target, text, expected_mtime);
+    let result = write_then_rename(&temp, &target, bytes, expected_mtime);
     if result.is_err() {
         // A failed write must not leave a dot-file behind in the user's folder.
         let _ = fs::remove_file(&temp);
@@ -523,12 +531,12 @@ fn atomic_write(target: &Path, text: &str, expected_mtime: Option<f64>) -> Resul
 fn write_then_rename(
     temp: &Path,
     target: &Path,
-    text: &str,
+    bytes: &[u8],
     expected_mtime: Option<f64>,
 ) -> Result<f64, DiskError> {
     let mut handle = fs::File::create(temp).map_err(|err| DiskError::io(err, temp))?;
     handle
-        .write_all(text.as_bytes())
+        .write_all(bytes)
         .map_err(|err| DiskError::io(err, temp))?;
     handle.sync_all().map_err(|err| DiskError::io(err, temp))?;
     drop(handle);
@@ -1106,6 +1114,123 @@ pub async fn disk_write<R: Runtime>(
     .await
 }
 
+/// Percent-decode a UTF-8 header value sent by `storage/native.js` for raw binary writes.
+fn percent_decode_utf8(raw: &str) -> Result<String, DiskError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(DiskError::new("outsideRoot", "invalid percent-encoded path"));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| DiskError::new("outsideRoot", "invalid percent-encoded path"))?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| DiskError::new("outsideRoot", "invalid percent-encoded path"))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| DiskError::new("outsideRoot", "path is not valid UTF-8"))
+}
+
+/// Ensure a directory path under a directory root exists, confining every existing
+/// ancestor inside `root.canonical` before creating missing child directories.
+fn ensure_subdir(root: &Root, rel: &str) -> Result<PathBuf, DiskError> {
+    if root.stale {
+        return Err(DiskError::not_found(&root.path));
+    }
+    if root.kind != RootKind::Directory {
+        return Err(DiskError::outside_root(&root.path));
+    }
+    let rel_path = relative(rel)?;
+    if rel_path.as_os_str().is_empty() {
+        return resolve(root, "", true);
+    }
+    let target = root.path.join(&rel_path);
+    // Walk up until an existing ancestor is found, then prove it stays inside root.
+    let mut ancestor = target.as_path();
+    while fs::symlink_metadata(ancestor).is_err() {
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| DiskError::outside_root(&target))?;
+    }
+    let canonical_ancestor =
+        fs::canonicalize(ancestor).map_err(|err| DiskError::io(err, &target))?;
+    if !canonical_ancestor.starts_with(&root.canonical) {
+        return Err(DiskError::outside_root(&target));
+    }
+    fs::create_dir_all(&target).map_err(|err| DiskError::io(err, &target))?;
+    let canonical_target = fs::canonicalize(&target).map_err(|err| DiskError::io(err, &target))?;
+    if !canonical_target.starts_with(&root.canonical) {
+        return Err(DiskError::outside_root(&target));
+    }
+    Ok(target)
+}
+
+/// Create a subdirectory inside a directory root (paired `<stem>/` attachment folders).
+#[tauri::command]
+pub async fn disk_mkdir<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: AppHandle<R>,
+    root: String,
+    path: String,
+) -> Result<(), DiskError> {
+    guard(&window)?;
+    blocking(move || {
+        let root = app.state::<Disk>().root(&root)?;
+        ensure_subdir(&root, &path)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Write raw binary bytes atomically into a registered root. Uses `tauri::ipc::Request`
+/// so multi-megabyte attachments cross IPC as raw bytes instead of JSON integer arrays.
+#[tauri::command]
+pub async fn disk_write_bytes<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: AppHandle<R>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Written, DiskError> {
+    guard(&window)?;
+    let headers = request.headers();
+    let root_id = headers
+        .get("x-vrtti-root")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| DiskError::new("io", "missing x-vrtti-root header"))?
+        .to_string();
+    let raw_path = headers
+        .get("x-vrtti-path")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let path = percent_decode_utf8(raw_path)?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err(DiskError::new("io", "disk_write_bytes expects raw bytes"));
+        }
+    };
+    blocking(move || {
+        let root = app.state::<Disk>().root(&root_id)?;
+        if root.kind == RootKind::Directory {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                if !parent.is_empty() {
+                    ensure_subdir(&root, parent)?;
+                }
+            }
+        }
+        let target = resolve(&root, &path, false)?;
+        let mtime = atomic_write_bytes(&target, &bytes, None)?;
+        Ok(Written { mtime })
+    })
+    .await
+}
+
 /// Rename an entry inside its own directory.
 #[tauri::command]
 pub async fn disk_rename<R: Runtime>(
@@ -1184,6 +1309,93 @@ pub async fn disk_remove<R: Runtime>(
         fs::remove_file(&target).map_err(|err| DiskError::io(err, &target))
     })
     .await
+}
+
+/// Remove a paired attachment subdirectory inside a directory root. Refuses the
+/// root directory itself and refuses symlinks so a bad call can never delete a
+/// user folder root or escape outside the root.
+#[tauri::command]
+pub async fn disk_remove_dir<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: AppHandle<R>,
+    root: String,
+    path: String,
+) -> Result<(), DiskError> {
+    guard(&window)?;
+    blocking(move || {
+        let root = app.state::<Disk>().root(&root)?;
+        if root.kind != RootKind::Directory || path.is_empty() {
+            return Err(DiskError::at(
+                "permission",
+                "cannot remove root directory",
+                &root.path,
+            ));
+        }
+        let target = resolve(&root, &path, true)?;
+        let meta = fs::symlink_metadata(&target).map_err(|err| DiskError::io(err, &target))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(DiskError::at(
+                "permission",
+                "target is not a subdirectory",
+                &target,
+            ));
+        }
+        let canonical = fs::canonicalize(&target).map_err(|err| DiskError::io(err, &target))?;
+        if canonical == root.canonical || !canonical.starts_with(&root.canonical) {
+            return Err(DiskError::outside_root(&target));
+        }
+        fs::remove_dir_all(&target).map_err(|err| DiskError::io(err, &target))
+    })
+    .await
+}
+
+/// Open a file in the system default application: "Open in default app" on a
+/// desktop space-folder attachment tile.
+#[tauri::command]
+pub async fn disk_open_default<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: AppHandle<R>,
+    root: String,
+    path: String,
+) -> Result<(), DiskError> {
+    guard(&window)?;
+    blocking(move || {
+        let root = app.state::<Disk>().root(&root)?;
+        let target = resolve(&root, &path, true)?;
+        open_default(&target)
+    })
+    .await
+}
+
+fn open_default(target: &Path) -> Result<(), DiskError> {
+    use std::process::Command;
+
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("explorer.exe");
+        command.arg(target);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg(target);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = Command::new("xdg-open");
+        command.arg(target);
+        command
+    };
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| DiskError::io(err, target))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Show a file in the file manager of the system: "Open location" in the row

@@ -22,7 +22,13 @@ import {
   putHandle,
   putSetting,
 } from "./storage/idb.js";
-import { isDirectoryReachable, openDirectoryPicker, openFilePicker, sameEntry } from "./storage/fsa.js";
+import {
+  isDirectoryReachable,
+  openDirectoryPicker,
+  openFilePicker,
+  readFileBytes,
+  sameEntry,
+} from "./storage/fsa.js";
 import { handleFromRoot, isNativeHandle, pruneRoots } from "./storage/native.js";
 import {
   hasDisk,
@@ -90,6 +96,9 @@ import { mountThumb } from "./ui/thumb.js";
 import { showHistory } from "./ui/history.js";
 import { showModelPrompt } from "./ui/modelprompt.js";
 import { mountPin } from "./ui/pin.js";
+import { mountNoteMedia } from "./ui/media.js";
+import { mountAttachSheet } from "./ui/attachsheet.js";
+import { mimeFromName, shouldAttachOnDrop } from "./files/crypto.js";
 import { fileNames, writeFiles } from "./model/backup.js";
 
 /** Wrong passphrases the unlock prompt tolerates before it gives up. */
@@ -269,10 +278,12 @@ async function start() {
     return choose({ title, options: spaces.map((space) => ({ id: space, label: space })) });
   }
 
-  // Declared here and assigned when the sidebar mounts below. Commands run
-  // long after startup, so the controller is always present when they execute.
+  // Declared here and assigned when the sidebar / media gallery mount below.
+  // Commands run long after startup, so both controllers exist when invoked.
   /** @type {ReturnType<typeof mountSidebar> | undefined} */
   let sidebar;
+  /** @type {ReturnType<typeof mountNoteMedia> | undefined} */
+  let media;
 
   register({
     id: "buffer.new",
@@ -1919,7 +1930,13 @@ async function start() {
         const files = [];
         for (const note of notes) {
           const content = kind === "age" ? await store.encryptForBackup(note.text) : note.text;
-          files.push({ name: /** @type {string} */ (names.get(note.id)), content });
+          files.push({
+            name: /** @type {string} */ (names.get(note.id)),
+            content,
+            files: note.files,
+            record: store.get(note.id),
+            encrypted: kind === "age",
+          });
         }
         const count = await writeFiles(dir, files);
         statusbar.notice(count === 1 ? "1 note backed up" : count + " notes backed up");
@@ -2125,6 +2142,20 @@ async function start() {
         }
         try {
           if (handle.kind === "directory") return await folders.addFolder(handle);
+          const guessed = mimeFromName(handle.name);
+          let attach = shouldAttachOnDrop(handle.name, guessed);
+          /** @type {Uint8Array | null} */
+          let bytes = null;
+          if (!attach && guessed === "application/octet-stream") {
+            bytes = await readFileBytes(handle);
+            attach = shouldAttachOnDrop(handle.name, "", bytes.subarray(0, 4096));
+          }
+          if (attach && media) {
+            if (!bytes) bytes = await readFileBytes(handle);
+            const file = new File([bytes], handle.name, { type: guessed });
+            await media.attachFiles([file]);
+            return;
+          }
           return await store.createFromFile(handle);
         } catch (err) {
           console.log("[vrtti] open from the shell failed", handle.rootPath, err);
@@ -2138,9 +2169,9 @@ async function start() {
       // from; the doc store keeps the bare file name as the title.
       // The default keeps an argument-less dispatch (a future palette) out of
       // a TypeError; createFromFile then rejects inside the catch below.
-      run: async ({ handle, path } = {}) => {
+      run: async ({ handle, path, pairedDir } = {}) => {
         try {
-          return await store.createFromFile(handle, { path });
+          return await store.createFromFile(handle, { path, pairedDir });
         } catch (err) {
           console.log("[vrtti] open from folder failed", path, err);
         }
@@ -2149,9 +2180,10 @@ async function start() {
   }
 
   const host = /** @type {HTMLElement} */ (document.getElementById("editor-host"));
-  // Kept, unlike before: search in files reveals a hit through this controller
-  // (architecture.md §16).
-  const editor = mountEditor(host, store);
+  const pane = /** @type {HTMLElement} */ (document.getElementById("editor-pane"));
+  // Mount CodeMirror inside #editor-pane right after #note-media so notes with
+  // attachments scroll gallery + line 1 together inside one scroll container.
+  const editor = mountEditor(pane, store);
   // View > Word Wrap in the desktop shell. Applied from this device's stored
   // value now, before the first buffer goes up.
   mountWordWrap(editor);
@@ -2221,6 +2253,44 @@ async function start() {
     onLargeJump: () => editor.largeView.openJump(),
   });
   const pin = mountPin({ store, notice: (text) => statusbar.notice(text) });
+  media = mountNoteMedia({ store, sync, notice: statusbar.notice });
+  const attachSheet = mountAttachSheet(media);
+
+  register({
+    id: "attach.pick",
+    title: "Attach file…",
+    keys: "Ctrl+Shift+KeyA",
+    run: (id) => {
+      if (typeof id === "string" && id && store.get(id) && store.activeId !== id) {
+        store.activate(id);
+      }
+      media?.pickFiles({ targetId: typeof id === "string" ? id : undefined });
+    },
+  });
+  register({
+    id: "attach.record",
+    title: "Record voice memo",
+    run: (id) => {
+      if (typeof id === "string" && id && store.get(id) && store.activeId !== id) {
+        store.activate(id);
+      }
+      media?.startVoiceMemo(typeof id === "string" ? id : undefined);
+    },
+  });
+  register({
+    id: "attach.sheet",
+    title: "Attach",
+    run: (id) => {
+      attachSheet.open(typeof id === "string" ? id : undefined);
+    },
+  });
+
+  sync.events.addEventListener("notice", (event) => {
+    const kind = /** @type {CustomEvent} */ (event).detail?.kind;
+    if (kind === "files-unsupported") {
+      statusbar.notice("Sync server needs an update to sync attachments");
+    }
+  });
   // The quick buttons of a mark (editor/spellcheck.js, withQuick). Each one
   // writes the shared settings record; the "shared-settings" event then
   // repaints the marks in every note. There is no Undo button: the notice
@@ -2254,6 +2324,7 @@ async function start() {
       const record = store.get(id);
       if (!record) return true;
       if (record.kind === "file") return false;
+      if (record.files && record.files.length > 0) return false;
       // A synced note is encrypted from its first moment, also when empty
       // (§27), so its text is the decoded one; when not decoded into memory yet
       // (desktop skips background preview warming), `firstLine === ""` without a
@@ -2289,6 +2360,80 @@ async function start() {
   }
 
   await store.start();
+  // Clean up unreferenced local attachment blobs on startup.
+  void store.pruneBlobs().catch((err) => console.log("[vrtti] blob prune failed", err));
+
+  // Drain any Android Web Share Target payloads stored by sw.js in "vrtti-share".
+  void (async () => {
+    const url = new URL(location.href);
+    const hasShareParam = url.searchParams.has("share");
+    let hasShareDb = hasShareParam;
+    if (!hasShareDb && typeof indexedDB.databases === "function") {
+      try {
+        const dbs = await indexedDB.databases();
+        hasShareDb = dbs.some((d) => d.name === "vrtti-share");
+      } catch {
+        // Ignore; non-Chromium browsers without databases() only open on ?share=1.
+      }
+    }
+    if (!hasShareDb) return;
+    if (hasShareParam) {
+      url.searchParams.delete("share");
+      history.replaceState(null, "", url.toString());
+    }
+    const items = await new Promise((resolve) => {
+      const req = indexedDB.open("vrtti-share", 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains("pending")) {
+          req.result.createObjectStore("pending", { keyPath: "id" });
+        }
+      };
+      req.onerror = () => resolve([]);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("pending")) {
+          db.close();
+          resolve([]);
+          return;
+        }
+        const tx = db.transaction("pending", "readwrite");
+        const st = tx.objectStore("pending");
+        const getAll = st.getAll();
+        getAll.onsuccess = () => {
+          const rows = getAll.result || [];
+          if (rows.length > 0) st.clear();
+          tx.oncomplete = () => {
+            db.close();
+            resolve(rows);
+          };
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve([]);
+        };
+      };
+    });
+    for (const item of items) {
+      const textParts = [item.title, item.text, item.url].filter((s) => typeof s === "string" && s.trim());
+      const sharedText = textParts.join("\n").trim();
+      const files = Array.isArray(item.files) ? item.files.filter((f) => f instanceof Blob && f.size > 0) : [];
+      if (!sharedText && files.length === 0) continue;
+      if (phoneMode()) run("sidebar.autoclose");
+      const created = await run("buffer.new");
+      if (sharedText && created?.id) {
+        if (store.activeId === created.id && !editor.view.state.readOnly) {
+          editor.view.dispatch({
+            changes: { from: 0, to: editor.view.state.doc.length, insert: sharedText },
+          });
+        } else {
+          store.updateContent(created.id, sharedText);
+        }
+      }
+      if (files.length > 0 && created?.id) {
+        await media?.attachFiles(files, created.id);
+      }
+    }
+  })().catch((err) => console.log("[vrtti] consume share failed", err));
   // The app is up: a note is on screen. This ends the start watch
   // (index.html, architecture.md §30). Not before store.start(): it awaits
   // IndexedDB, and a start that waits there shows an editor with no note,
@@ -2402,6 +2547,7 @@ async function start() {
     expireOldRecent: (now) => store.expireOldRecent(now),
     emptyOldTrash: (now) => store.emptyOldTrash(now),
     sidebar,
+    media,
     settings: { get: getSetting, put: putSetting },
     // Spellcheck surface for the checks (architecture.md §11): the language
     // the last pass found, and the detector itself for table-driven cases.

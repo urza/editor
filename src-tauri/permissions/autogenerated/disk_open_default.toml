@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-disk-open-default"
+description = "Enables the disk_open_default command without any pre-configured scope."
+commands.allow = ["disk_open_default"]
+
+[[permission]]
+identifier = "deny-disk-open-default"
+description = "Denies the disk_open_default command without any pre-configured scope."
+commands.deny = ["disk_open_default"]

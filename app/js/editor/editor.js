@@ -479,8 +479,12 @@ export function mountEditor(host, store) {
     );
   }
 
+  // Large-file CSS rules (`#editor-host.large-active`) target #editor-host
+  // even when CodeMirror mounts inside #editor-pane alongside #note-media.
+  const overlayHost =
+    /** @type {HTMLElement | null} */ (host.closest("#editor-host")) ?? host;
   const largeView = mountLargeView({
-    host,
+    host: overlayHost,
     view,
     store,
     largeFiles,

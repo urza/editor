@@ -271,6 +271,7 @@ public static class Revisions
             && JsonNode.Parse(value.GetRawText()) is JsonObject node)
         {
             node.Remove("sealed");
+            node.Remove("files");
             meta = JsonSerializer.SerializeToElement(node);
         }
 

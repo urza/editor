@@ -22,7 +22,7 @@
 
 import { isDesktop } from "../model/capabilities.js";
 import { LIMITS, isNoAnswer, withTimeLimit } from "../model/timelimit.js";
-import { isNativeHandle, pickFile, pickFolder, pickSave } from "./native.js";
+import { isNativeHandle, openDefault, pickFile, pickFolder, pickSave } from "./native.js";
 
 /** @typedef {any} FileHandle FileSystemFileHandle; no lib.dom types without a build step. */
 /** @typedef {any} DirHandle FileSystemDirectoryHandle. */
@@ -247,6 +247,93 @@ export async function writeFile(handle, content, opts) {
   // write, so this must never be fire-and-forget.
   await writable.close();
   return undefined;
+}
+
+/**
+ * Write raw binary bytes (images, videos, encrypted blobs) to a file handle.
+ * @param {FileHandle} handle @param {ArrayBuffer | Uint8Array} bytes
+ */
+export async function writeFileBytes(handle, bytes) {
+  if (isNativeHandle(handle) && typeof handle.writeBytes === "function") {
+    return handle.writeBytes(bytes);
+  }
+  const writable = await handle.createWritable();
+  await writable.write(bytes);
+  await writable.close();
+  return undefined;
+}
+
+/**
+ * Get or create a subdirectory handle inside `dir`.
+ * @param {DirHandle} dir @param {string} name @param {{create?: boolean}} [opts]
+ * @returns {Promise<DirHandle>}
+ */
+export function dirIn(dir, name, opts = { create: true }) {
+  return dir.getDirectoryHandle(name, opts);
+}
+
+/**
+ * Remove a file or subdirectory inside `dir`. Ignores NotFoundError when `ignoreMissing` is set.
+ * @param {DirHandle} dir @param {string} name
+ * @param {{recursive?: boolean, ignoreMissing?: boolean}} [opts]
+ */
+export async function removeEntry(dir, name, { recursive = false, ignoreMissing = false } = {}) {
+  if (!dir || dir.oldBrowser) return;
+  try {
+    await dir.removeEntry(name, { recursive });
+  } catch (err) {
+    if (ignoreMissing && err && (err.name === "NotFoundError" || err.code === "notFound")) return;
+    throw err;
+  }
+}
+
+/**
+ * Rename a subdirectory inside `dir` (paired `<stem>/` folder rename).
+ * Native handles rename atomically via `disk_rename`; browser FSA falls back to
+ * copy + recursive delete when `DirectoryHandle.move` is absent.
+ * @param {DirHandle} dir @param {string} oldName @param {string} newName
+ */
+export async function renameDirectory(dir, oldName, newName) {
+  if (!dir || dir.oldBrowser || oldName === newName) return;
+  if (isNativeHandle(dir)) {
+    const entries = await listDirectory(dir);
+    if (!entries.some((e) => e.kind === "directory" && e.name === oldName)) return;
+    const sub = await dir.getDirectoryHandle(oldName);
+    await sub.move(newName);
+    return;
+  }
+  let oldDir;
+  try {
+    oldDir = await dir.getDirectoryHandle(oldName, { create: false });
+  } catch (err) {
+    if (err && err.name === "NotFoundError") return;
+    throw err;
+  }
+  if (typeof oldDir.move === "function") {
+    try {
+      await oldDir.move(newName);
+      return;
+    } catch {
+      // Fall through to copy + delete on browsers where move() refuses directories.
+    }
+  }
+  const nextDir = await dir.getDirectoryHandle(newName, { create: true });
+  for (const entry of await listDirectory(oldDir)) {
+    if (entry.kind !== "file") continue;
+    const { bytes } = await readFileBytes(entry.handle);
+    await writeFileBytes(await fileIn(nextDir, entry.name), bytes);
+  }
+  await dir.removeEntry(oldName, { recursive: true });
+}
+
+/**
+ * Open a native file handle in the system default application.
+ * @param {FileHandle} handle
+ */
+export async function openInDefaultApp(handle) {
+  if (!isNativeHandle(handle)) return false;
+  await openDefault(handle);
+  return true;
 }
 
 /**

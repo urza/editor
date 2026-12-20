@@ -124,7 +124,7 @@ token) and `POST /api/joins/redeem` (no token). Request bodies are limited to 10
 | Method   | Path                              | Result                                                |
 | -------- | --------------------------------- | ----------------------------------------------------- |
 | `GET`    | `/api/health`                     | `{ ok: true }`. No token needed.                      |
-| `GET`    | `/api/version`                    | `{ build: 202610171403 }`. The UTC minute of the build, `yyyyMMddHHmm`. No token needed. Compare it with your last build to see that a deploy took. |
+| `GET`    | `/api/version`                    | `{ build: 202610171403, files: true }`. The UTC minute of the build, `yyyyMMddHHmm`, plus `files: true` for attachment support. No token needed. |
 | `GET`    | `/api/status`                     | Pretty-printed diagnostic JSON (`ok`, `build`, `serverTime`, `startedAt`, `uptimeSeconds`, `corsOrigins`, `database`, `vllm`). No token needed, and never exposes tokens, API keys, the vLLM URL or IP, ids, space names or note text. |
 | `POST`   | `/api/devices`                    | Server token. `{ id, tokenHash }`, 201. 409 when the id or hash is taken. 403 with a device token. |
 | `POST`   | `/api/devices/successor`          | `{ id, tokenHash }`, 201. Registers the successor of the caller, at most one. 409 on a second one. |
@@ -146,6 +146,8 @@ token) and `POST /api/joins/redeem` (no token). Request bodies are limited to 10
 | `GET`    | `/api/docs/{id}/revisions`        | History, newest first, without content.               |
 | `GET`    | `/api/docs/{id}/revisions/{rev}`  | One revision, or 404.                                 |
 | `DELETE` | `/api/docs/{id}/revisions?below=` | `{ purged }`. Removes revisions below `below`. The newest one always stays. |
+| `POST`, `PATCH`, `HEAD`, `DELETE` | `/api/tus` and `/api/tus/{uploadId}` | Resumable tus upload for encrypted attachment blobs (50 MB cap plus encryption overhead). Requires `fileId` (32-char lowercase hex) in `Upload-Metadata`. Completed blobs move atomically into `files/<fileId>` next to the SQLite database. |
+| `GET`    | `/api/files/{id}`                 | Streams the encrypted attachment blob `files/{id}` with immutable `Cache-Control` headers. Any registered device may fetch by id; decryption requires the key inside `meta.sealed`. |
 | `GET`    | `/api/model`                      | `{ diacritics: false, prompt: false }` without `VRTTI_MODEL_URL`. With it: `{ diacritics: true, prompt: true, name, state, served, why }`, where `state` is `answers`, `not answering` or `name not served` (a live check, see "Language model"). |
 | `POST`   | `/api/model/diacritics`           | Body `{ text }`, one paragraph of at most 20,000 characters. 200 `{ text }` with the answer of the model. 404 without a model, 413 above the limit, 502 when the model fails or takes more than 30 seconds. |
 | `POST`   | `/api/model/prompt`               | Body `{ prompt, text }` (at most 20,000 prompt characters and 200,000 text characters). 200 `{ text }` with the answer of the model. 404 without a model, 413 above the limit, 502 when the model fails or takes more than 4 minutes. |
@@ -171,8 +173,11 @@ The server refuses plain text with a 400, for each document but the keyring reco
 
 - the content of a `text` row starts with `-----BEGIN AGE ENCRYPTED FILE-----`;
   a tombstone has no content, or age content;
-- `meta` is an object with no keys but `kind`, `enc` and `sealed`;
-- `meta.sealed` is an armored age file too.
+- `meta` is an object with no keys but `kind`, `enc`, `sealed` and `files`;
+- `meta.sealed` is an armored age file too;
+- `meta.files`, when present, is an array of 32-char lowercase hex blob ids (full files and thumbnails).
+
+Attachment blobs live in `files/` next to the SQLite file, with partial tus uploads in `tus-temp/`. On push, a `deleted` tombstone or a `meta.files` array replaces that note's rows in `doc_files` (pushes that omit `meta.files` keep existing references). Blobs whose reference count drops to zero record `unused_since` and clear it if restored. Once a day on push, cleanup deletes blobs unused for more than 30 days, uploaded blobs unreferenced for more than 24 hours, and expired partial tus uploads.
 
 Purge exists for the conversion of a plaintext document to an encrypted one. The old
 revisions still hold the readable text, so the client purges them after the first

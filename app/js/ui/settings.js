@@ -21,6 +21,15 @@ import { phoneMode, watchBack } from "./shell.js";
 import { SYNC_LABEL } from "./statusbar.js";
 import { buildSpellPage } from "./spellpage.js";
 import { changedCount, wordList } from "../model/spellsettings.js";
+import {
+  getDownloadPolicy,
+  getKeepOriginal,
+  getListThumbs,
+  setDownloadPolicy,
+  setKeepOriginal,
+  setListThumbs,
+  supportsWifiOnlySetting,
+} from "../files/store.js";
 
 /**
  * The keyring the Security and Devices sections report on, handed in by mountSettings.
@@ -436,6 +445,15 @@ const SECTIONS = [
         more: "Shows two lines of each note's text in place of one. Stays on this device.",
         get: () => listRowsLong(),
         set: () => run("view.listRows"),
+      },
+      {
+        type: "toggle",
+        key: "list-thumbs",
+        label: "Pictures in the note list",
+        hint: "Thumbnail strip on notes with media. This device.",
+        more: "When off, notes with attachments show a single compact count chip instead of thumbnails.",
+        get: () => getListThumbs(),
+        set: () => setListThumbs(!getListThumbs()),
       },
     ],
   },
@@ -865,6 +883,32 @@ const SECTIONS = [
     group: "system",
     status: async () => ((await isPersisted()) ? "persistent" : "not persistent"),
     items: [
+      {
+        type: "select",
+        key: "files-download",
+        label: "Download files",
+        hint: "When synced notes pull attachments. This device.",
+        more: "Thumbnails always download right away. With When I tap, full pictures, videos, and files download when you open them.",
+        get: () => getDownloadPolicy(),
+        options: () => {
+          const opts = [{ value: "always", label: "Always" }];
+          if (supportsWifiOnlySetting()) {
+            opts.push({ value: "wifi", label: "On Wi-Fi only" });
+          }
+          opts.push({ value: "tap", label: "When I tap" });
+          return opts;
+        },
+        set: (value) => setDownloadPolicy(/** @type {any} */ (value)),
+      },
+      {
+        type: "toggle",
+        key: "files-keep-original",
+        label: "Keep original pictures and videos",
+        hint: "Skip compression on attach. 50 MB limit. This device.",
+        more: "When off, pictures shrink to 2500 px with EXIF kept and videos over 2 MB shrink to 720p H.264 before encryption.",
+        get: () => getKeepOriginal(),
+        set: () => setKeepOriginal(!getKeepOriginal()),
+      },
       {
         type: "info",
         key: "persisted",
