@@ -4355,3 +4355,19 @@ The sync server, SQLite tables, HTTP endpoints, and wire format stay unchanged.
 - Voice memos (`ui/recorder.js`, `ui/voice.js`) record up to 5 minutes (rejecting clips under 1 s as `"Too short"`) with a compact waveform recording bar and pill player; `src-tauri/src/lib.rs` grants Linux WebKitGTK microphone permission via `on_permission_request`.
 - Desktop adds zero permanent toolbar buttons: users attach via capture-phase `Ctrl+V`/`Cmd+V` media paste, drag-and-drop (plain text/code opens as note, media/binary attaches), native `File > Attach File…` (`CmdOrCtrl+Shift+A`) and `File > Record Voice Memo`, and the note `⋯` menu. Desktop sidebar rows show only a dim monochrome paperclip + count when a note has attachments.
 - Phone mode (`html.phone`) expands the thumb arc to 4 round buttons (`New`, `Attach`, `Note list / Back`, `Settings`), opens a thumb-zone Attach bottom sheet (`Camera`, `Photos`, `Voice memo`, `Paste media`, `File`), registers Android `share_target` (`manifest.webmanifest` + `sw.js` using a dedicated `vrtti-share` IndexedDB), and shows a phone note-list thumbnail strip (`4` flat + up to `3` stacked + `+N` + voice/file chips, hidden when PIN-locked, toggleable via `Pictures in the note list`).
+
+## 35. Document formatting and large-file syntax highlighting (2026-12-21)
+
+### Built-in streaming code formatters (`editor/formatters.js`, `src-tauri/src/bigfile_lang.rs`, `editor/editor.js`, `editor/transform.js`, `src-tauri/src/lib.rs`)
+
+- `Ctrl+K, Ctrl+D` and desktop `Edit > Format Document` (`edit.formatDocument`) run lightweight built-in token formatters with `\t` indentation across JSON/JSONC, JS/TS/JSX/TSX, HTML, CSS, and C# without adding vendored dependencies. Markdown and plain text stay untouched.
+- For JSON/JSONC, the formatter breaks objects and arrays onto lines with `: ` after keys, keeps empty `{}` and `[]` compact, preserves strings, key order, and numeric precision verbatim, and tolerates comments and trailing commas best-effort.
+- For regular notes, `editor.js` resolves the buffer's real language (ignoring temporary `autoPlainIds` parser fallbacks so 512 KB to 4 MB code files still format) and applies one undoable transaction.
+- For large-file sessions, `bigfile_format` in Rust (`src-tauri/src/bigfile.rs`, gated by `hasNativeLargeFormat`) and `op: "format"` in `editor/largefile.worker.js` stream across 64 KiB pieces on a background thread while driving `#largefile-loading` with live progress and a Cancel button.
+- Rust keeps at most one zero-copy pointer-swap undo snapshot so `Ctrl+Z` reverses a 57 MB format in O(1); the browser Worker keeps swap undo up to 16 MB and drops old chunks above 16 MB; phone mode caps large-file format at 16 MB with a status notice and adds no extra phone bar button.
+
+### Viewport syntax highlighting and per-piece lexical state (`editor/lexstate.js`, `editor/largehighlight.js`, `editor/largeview.js`, `src-tauri/src/bigfile_lang.rs`)
+
+- `editor/largehighlight.js` runs a lightweight CodeMirror `ViewPlugin` over `view.visibleRanges` using Mariana palette colors for JSON, JS/TS/JSX/TSX, HTML, CSS, C#, and Markdown (and updates small-file JSON property keys in `editor/lang.js` to Mariana teal `#5FB4B4` so small and large JSON match).
+- Per-4-KiB checkpoints inside the active 20-96 KiB window keep mid-window scroll and typing updates under 1 ms without building a Lezer AST.
+- Both Rust (`bigfile.rs`) and the Web Worker (`largefile.worker.js`) cache a 1-byte lexical state per 64 KiB piece (`lexstate.js` / `bigfile_lang.rs`) lazily up to `windowStart` (0 pieces scanned at byte 0; edits truncate only pieces after the edit). Each `WindowSlice` returns `startLexState`, so jumping to the middle of a 57 MB file starts in the exact string, comment, tag, or fence state.

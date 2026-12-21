@@ -96,7 +96,7 @@ export const workerLargeBackend = {
 
   /**
    * @param {string} sessionId
-   * @param {{ centerUtf16?: number, maxChars?: number, snapLine?: boolean, targetLine?: number }} opts
+   * @param {{ centerUtf16?: number, maxChars?: number, snapLine?: boolean, targetLine?: number, lexLang?: string }} opts
    */
   async window(sessionId, opts) {
     return rpc({ op: "window", sessionId, ...opts });
@@ -110,14 +110,14 @@ export const workerLargeBackend = {
     return rpc({ op: "edit", sessionId, edits });
   },
 
-  /** @param {string} sessionId @param {number} [maxChars] */
-  async undo(sessionId, maxChars) {
-    return rpc({ op: "undo", sessionId, maxChars });
+  /** @param {string} sessionId @param {number} [maxChars] @param {string} [lexLang] */
+  async undo(sessionId, maxChars, lexLang) {
+    return rpc({ op: "undo", sessionId, maxChars, lexLang });
   },
 
-  /** @param {string} sessionId @param {number} [maxChars] */
-  async redo(sessionId, maxChars) {
-    return rpc({ op: "redo", sessionId, maxChars });
+  /** @param {string} sessionId @param {number} [maxChars] @param {string} [lexLang] */
+  async redo(sessionId, maxChars, lexLang) {
+    return rpc({ op: "redo", sessionId, maxChars, lexLang });
   },
 
   /**
@@ -130,10 +130,24 @@ export const workerLargeBackend = {
 
   /**
    * @param {string} sessionId
-   * @param {{ query: string, replacement: string, matchCase: boolean, centerUtf16: number, maxChars?: number }} opts
+   * @param {{ query: string, replacement: string, matchCase: boolean, centerUtf16: number, maxChars?: number, lexLang?: string }} opts
    */
   async replaceAll(sessionId, opts) {
     return rpc({ op: "replaceAll", sessionId, ...opts });
+  },
+
+  /**
+   * @param {string} sessionId
+   * @param {{ lang: string, formatId: string, cursorUtf16?: number, maxChars?: number }} opts
+   * @param {(p: { loadedBytes: number, totalBytes: number }) => void} onProgress
+   */
+  async format(sessionId, opts, onProgress) {
+    progressListeners.set(opts.formatId, onProgress);
+    try {
+      return await rpc({ op: "format", sessionId, ...opts });
+    } finally {
+      progressListeners.delete(opts.formatId);
+    }
   },
 
   /**

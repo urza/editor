@@ -37,6 +37,9 @@ export const LONG_LINE_PHONE_CHARS = 16 * 1024;
 // or rewrites 55 MB to IndexedDB on an accidental tap.
 export const PHONE_READONLY_BYTES = 4 * 1024 * 1024;
 
+// Phone format cap: keep large-file formatting safe inside mobile tab RAM.
+export const PHONE_FORMAT_MAX_BYTES = 16 * 1024 * 1024;
+
 // Idle autosave debounce for large files on desktop (ms). Longer than the
 // 300 ms small-note debounce so typing does not rewrite 55 MB on every pause.
 export const LARGE_SAVE_DELAY_MS = 2500;
@@ -101,6 +104,7 @@ export function formatBytes(bytes) {
  * @property {boolean} canUndo
  * @property {boolean} canRedo
  * @property {boolean} isLongLine
+ * @property {number} [startLexState]
  */
 
 /**
@@ -124,6 +128,11 @@ export function formatBytes(bytes) {
  * @property {boolean} manualSaveOnly    True on phone editing > PHONE_READONLY_BYTES.
  * @property {boolean} externalConflict  Set when file changed on disk while dirty.
  * @property {string | null} errorMessage
+ * @property {string} lang               Active syntax/format language id for viewport highlighting.
+ * @property {boolean} formatting        True while streaming format runs on a background thread.
+ * @property {string | null} formatId    Cancellation token for an active format run.
+ * @property {number} formatDoneBytes
+ * @property {number} formatTotalBytes
  * @property {any} handle                Native or FSA file handle, or null for scratch/synced notes.
  * @property {WindowSlice | null} window Current active window slice.
  * @property {number} cursorUtf16        Global cursor offset for restoring across tab switches.
@@ -181,6 +190,11 @@ export function createLargeFileManager() {
       manualSaveOnly: readOnly,
       externalConflict: false,
       errorMessage: null,
+      lang: "plain",
+      formatting: false,
+      formatId: null,
+      formatDoneBytes: 0,
+      formatTotalBytes: 0,
       handle,
       window: null,
       cursorUtf16: 0,
@@ -386,8 +400,13 @@ export function createLargeFileManager() {
     sessions.delete(id);
     if (s.status === "loading") {
       void backendOf(s).cancelOpen(s.openId);
-    } else if (s.sessionId) {
-      void backendOf(s).close(s.sessionId);
+    } else {
+      if (s.formatting && s.formatId) {
+        void backendOf(s).cancelOpen(s.formatId);
+      }
+      if (s.sessionId) {
+        void backendOf(s).close(s.sessionId);
+      }
     }
     emit("close", { id });
   }
@@ -395,21 +414,23 @@ export function createLargeFileManager() {
   /**
    * Fetch a new viewport window from the backend and update `session.window`.
    * @param {string} id
-   * @param {{ centerUtf16?: number, maxChars?: number, snapLine?: boolean, targetLine?: number }} opts
+   * @param {{ centerUtf16?: number, maxChars?: number, snapLine?: boolean, targetLine?: number, lexLang?: string }} opts
    */
   async function fetchWindow(id, opts) {
     const s = sessions.get(id);
-    if (!s || s.status !== "ready" || !s.sessionId) return null;
+    if (!s || s.status !== "ready" || !s.sessionId || s.formatting) return null;
     // Wait for any in-flight delta edits so the window never reflects stale text.
     await s.editChain;
-    const isLong = Boolean(s.window?.isLongLine || s.maxLineUtf16 > 8192);
+    const isLong = Boolean(s.window?.isLongLine);
     const maxChars = opts.maxChars ?? windowCharsFor(isLong);
-    const win = await backendOf(s).window(s.sessionId, { ...opts, maxChars });
+    const lexLang = opts.lexLang ?? s.lang;
+    const win = await backendOf(s).window(s.sessionId, { ...opts, maxChars, lexLang });
     if (sessions.get(id) !== s) return null;
     s.window = win;
     s.totalUtf16 = win.totalUtf16;
     s.totalLines = win.totalLines;
     s.totalBytes = win.totalBytes;
+    s.maxLineUtf16 = win.maxLineUtf16;
     s.dirty = win.dirty;
     s.canUndo = win.canUndo;
     s.canRedo = win.canRedo;
@@ -447,12 +468,15 @@ export function createLargeFileManager() {
   /** @param {string} id */
   async function undo(id) {
     const s = sessions.get(id);
-    if (!s || s.status !== "ready" || !s.sessionId) return null;
+    if (!s || s.status !== "ready" || !s.sessionId || s.formatting) return null;
     await s.editChain;
-    const isLong = Boolean(s.window?.isLongLine || s.maxLineUtf16 > 8192);
-    const res = await backendOf(s).undo(s.sessionId, windowCharsFor(isLong));
+    const isLong = Boolean(s.window?.isLongLine);
+    const res = await backendOf(s).undo(s.sessionId, windowCharsFor(isLong), s.lang);
     if (sessions.get(id) !== s || !res?.ok) return res;
-    if (res.window) s.window = res.window;
+    if (res.window) {
+      s.window = res.window;
+      s.maxLineUtf16 = res.window.maxLineUtf16;
+    }
     s.totalUtf16 = res.totalUtf16;
     s.totalLines = res.totalLines;
     s.totalBytes = res.totalBytes;
@@ -468,12 +492,15 @@ export function createLargeFileManager() {
   /** @param {string} id */
   async function redo(id) {
     const s = sessions.get(id);
-    if (!s || s.status !== "ready" || !s.sessionId) return null;
+    if (!s || s.status !== "ready" || !s.sessionId || s.formatting) return null;
     await s.editChain;
-    const isLong = Boolean(s.window?.isLongLine || s.maxLineUtf16 > 8192);
-    const res = await backendOf(s).redo(s.sessionId, windowCharsFor(isLong));
+    const isLong = Boolean(s.window?.isLongLine);
+    const res = await backendOf(s).redo(s.sessionId, windowCharsFor(isLong), s.lang);
     if (sessions.get(id) !== s || !res?.ok) return res;
-    if (res.window) s.window = res.window;
+    if (res.window) {
+      s.window = res.window;
+      s.maxLineUtf16 = res.window.maxLineUtf16;
+    }
     s.totalUtf16 = res.totalUtf16;
     s.totalLines = res.totalLines;
     s.totalBytes = res.totalBytes;
@@ -520,12 +547,13 @@ export function createLargeFileManager() {
    */
   async function replaceAll(id, opts) {
     const s = sessions.get(id);
-    if (!s || s.status !== "ready" || !s.sessionId) return null;
+    if (!s || s.status !== "ready" || !s.sessionId || s.formatting) return null;
     await s.editChain;
-    const isLong = Boolean(s.window?.isLongLine || s.maxLineUtf16 > 8192);
+    const isLong = Boolean(s.window?.isLongLine);
     const res = await backendOf(s).replaceAll(s.sessionId, {
       ...opts,
       maxChars: windowCharsFor(isLong),
+      lexLang: s.lang,
     });
     if (sessions.get(id) !== s) return null;
     if (res.window) s.window = res.window;
@@ -537,6 +565,114 @@ export function createLargeFileManager() {
     s.canRedo = res.canRedo;
     emit("edit", { id, session: s });
     return res;
+  }
+
+  /**
+   * Stream-format a large file off the main thread with progress and cancel.
+   * @param {string} id
+   * @param {{ lang: string, cursorUtf16?: number }} opts
+   */
+  async function format(id, opts) {
+    const s = sessions.get(id);
+    if (!s || s.status !== "ready" || !s.sessionId) return { ok: false, reason: "not-ready" };
+    if (s.readOnly) return { ok: false, reason: "readonly" };
+    if (s.formatting) return { ok: false, reason: "busy" };
+    if (phoneMode() && s.totalBytes > PHONE_FORMAT_MAX_BYTES) {
+      return { ok: false, reason: "phone-too-large" };
+    }
+
+    await s.editChain;
+    if (sessions.get(id) !== s || s.status !== "ready" || !s.sessionId) {
+      return { ok: false, reason: "not-ready" };
+    }
+
+    const formatId = crypto.randomUUID();
+    s.lang = opts.lang;
+    s.formatting = true;
+    s.formatId = formatId;
+    s.formatDoneBytes = 0;
+    s.formatTotalBytes = s.totalBytes;
+    emit("progress", { id, session: s });
+
+    const onProgress = ({ loadedBytes, totalBytes }) => {
+      if (sessions.get(id) !== s || !s.formatting || s.formatId !== formatId) return;
+      s.formatDoneBytes = loadedBytes;
+      if (totalBytes > 0) s.formatTotalBytes = totalBytes;
+      emit("progress", { id, session: s });
+    };
+
+    try {
+      const res = await backendOf(s).format(
+        s.sessionId,
+        {
+          lang: opts.lang,
+          formatId,
+          cursorUtf16: opts.cursorUtf16 ?? s.cursorUtf16,
+          // Request normal multi-line window size so a formatted 1-line JSON
+          // opens straight into a spacious multi-line window.
+          maxChars: windowCharsFor(false),
+        },
+        onProgress
+      );
+      if (sessions.get(id) !== s) return { ok: false, reason: "closed" };
+      const prevUtf16 = s.totalUtf16;
+      s.formatting = false;
+      s.formatId = null;
+      if (res.window) s.window = res.window;
+      s.totalUtf16 = res.totalUtf16;
+      s.totalLines = res.totalLines;
+      s.totalBytes = res.totalBytes;
+      s.maxLineUtf16 = res.maxLineUtf16 ?? res.window?.maxLineUtf16 ?? s.maxLineUtf16;
+      s.dirty = res.dirty;
+      s.canUndo = res.canUndo;
+      s.canRedo = res.canRedo;
+      if (res.changed && res.window) {
+        const nextPos = Math.max(
+          res.window.windowStart,
+          Math.min(
+            prevUtf16 > 0 ? Math.round((s.cursorUtf16 / prevUtf16) * res.totalUtf16) : 0,
+            res.window.windowEnd
+          )
+        );
+        s.cursorUtf16 = nextPos;
+        s.anchorUtf16 = nextPos;
+      }
+      emit("progress", { id, session: s });
+      if (res.changed) emit("edit", { id, session: s });
+      return { ok: true, changed: Boolean(res.changed), window: res.window };
+    } catch (err) {
+      if (sessions.get(id) !== s) return { ok: false, reason: "closed" };
+      s.formatting = false;
+      s.formatId = null;
+      emit("progress", { id, session: s });
+      if (err && /** @type {any} */ (err).name === "AbortError") {
+        return { ok: false, reason: "cancelled" };
+      }
+      if (err && /** @type {any} */ (err).code === "unsupported") {
+        return { ok: false, reason: "unsupported", message: /** @type {Error} */ (err).message };
+      }
+      console.log("[vrtti] largefile format failed", s.name, err);
+      return {
+        ok: false,
+        reason: "error",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /** @param {string} id */
+  async function cancelFormat(id) {
+    const s = sessions.get(id);
+    if (!s || !s.formatting || !s.formatId) return false;
+    await backendOf(s).cancelOpen(s.formatId);
+    return true;
+  }
+
+  /** @param {string} id @param {string} lang */
+  function setLang(id, lang) {
+    const s = sessions.get(id);
+    if (!s) return;
+    s.lang = lang || "plain";
   }
 
   /**
@@ -663,6 +799,9 @@ export function createLargeFileManager() {
     redo,
     search,
     replaceAll,
+    format,
+    cancelFormat,
+    setLang,
     save,
     setReadOnly,
     readRange,

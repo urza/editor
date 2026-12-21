@@ -13,8 +13,8 @@
 // ids in two files, where they could drift apart.
 
 import { Compartment, Facet } from "@codemirror/state";
-import { StreamLanguage } from "@codemirror/language";
-import { tags } from "@lezer/highlight";
+import { LanguageSupport, StreamLanguage } from "@codemirror/language";
+import { styleTags, tags } from "@lezer/highlight";
 import { markdownMode } from "./markdown.js";
 import {
   javascript,
@@ -25,8 +25,17 @@ import {
 } from "@codemirror/lang-javascript";
 import { html, htmlLanguage } from "@codemirror/lang-html";
 import { css, cssLanguage } from "@codemirror/lang-css";
-import { json, jsonLanguage } from "@codemirror/lang-json";
+import { jsonLanguage as rawJsonLanguage } from "@codemirror/lang-json";
 import { csharp } from "@codemirror/legacy-modes/mode/clike";
+
+// Give JSON keys Mariana's property-definition teal (#5FB4B4) without changing
+// plain property access in JS or CSS, matching large-file JSON highlighting.
+// Unqualified `PropertyName` overrides `@lezer/json`'s same-depth rule in
+// `@lezer/highlight`'s `ruleNodeProp.combine`.
+const jsonLanguage = rawJsonLanguage.configure({
+  props: [styleTags({ PropertyName: tags.definition(tags.propertyName) })],
+});
+const json = () => new LanguageSupport(jsonLanguage);
 
 // C# has no Lezer grammar, so it runs on CodeMirror's legacy stream
 // tokenizer: keywords, types, strings, numbers and comments, which is what a

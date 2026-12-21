@@ -2143,7 +2143,9 @@ body.shift-held #open-list .buffer-row:hover .buffer-close {
 #largefile-loading {
   position: absolute;
   inset: 0;
-  z-index: 4;
+  /* Above #largefile-bar, #largefile-panel, and #largefile-scrollbar (z-index 4)
+     so the format progress overlay cleanly covers them while formatting runs. */
+  z-index: 5;
   display: flex;
   align-items: center;
   justify-content: center;

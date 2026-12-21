@@ -8,6 +8,9 @@
 // and keeps edits, undo/redo, window slicing, and full-file search off the
 // main thread.
 
+import { LEX_NORMAL, advanceLexState, normalizeLexLang } from "./lexstate.js";
+import { createStreamFormatter } from "./formatters.js";
+
 const READ_CHUNK_BYTES = 1024 * 1024;
 const PIECE_CHARS = 64 * 1024;
 const LINE_SNAP_LIMIT = 4096;
@@ -18,18 +21,33 @@ const MAX_WINDOW_HIGHLIGHTS = 2000;
 const UNDO_COALESCE_MS = 600;
 const MAX_UNDO_ENTRIES = 300;
 const MAX_READ_RANGE = 1024 * 1024;
+// Above 16 MB in the JS worker, drop the old chunks after formatting instead
+// of holding two giant UTF-16 buffers in browser/mobile RAM.
+const WORKER_FORMAT_UNDO_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
  * @typedef {{ source: 0 | 1, idx: number, start: number, len: number, newlines: number }} Piece
  * @typedef {{ pos: number, removeLen: number, insert: string }} EditOp
  * @typedef {{
+ *   snapshot?: false,
  *   undoOps: EditOp[],
  *   redoOps: EditOp[],
  *   beforeCursor: number,
  *   afterCursor: number,
  *   timestamp: number,
  *   coalesceable: boolean,
- * }} UndoEntry
+ * }} EditUndoEntry
+ * @typedef {{
+ *   snapshot: true,
+ *   altOriginal: string[],
+ *   altAdd: string[],
+ *   altPieces: Piece[],
+ *   altMaxLine: number,
+ *   altBytes: number,
+ *   beforeCursor: number,
+ *   afterCursor: number,
+ * }} SnapshotUndoEntry
+ * @typedef {EditUndoEntry | SnapshotUndoEntry} UndoEntry
  */
 
 /** @param {string} s */
@@ -137,11 +155,27 @@ class WorkerPieceDoc {
     /** @type {number | null} */
     this.cleanUndoDepth = 0;
     this.searchGen = 0;
+    /** Normalized lexical family currently cached in `lexStates`. */
+    this.lexLang = "";
+    /** @type {number[]} Lazy per-piece end lexical states (computed only up to viewed piece). */
+    this.lexStates = [];
+
+    this.initFromChunks(originalChunks);
+  }
+
+  /** @param {string[]} chunks */
+  initFromChunks(chunks) {
+    this.originalChunks = chunks;
+    this.addChunks = [];
+    this.pieces = [];
+    this.totalUtf16 = 0;
+    this.maxLineUtf16 = 0;
+    this.lexStates.length = 0;
 
     let curLine = 0;
     let totalNl = 0;
-    for (let i = 0; i < originalChunks.length; i++) {
-      const ch = originalChunks[i];
+    for (let i = 0; i < chunks.length; i++) {
+      const ch = chunks[i];
       if (!ch.length) continue;
       const nl = countNewlines(ch);
       if (nl === 0) {
@@ -165,6 +199,83 @@ class WorkerPieceDoc {
       totalNl += nl;
     }
     this.totalLines = totalNl + 1;
+  }
+
+  /**
+   * Exact 1-byte lexical state at `offset` for `lang`, lazily caching per-piece
+   * end states up to the piece holding `offset`. Offset 0 scans zero pieces.
+   * @param {string} lang
+   * @param {number} offset
+   */
+  lexStateAt(lang, offset) {
+    const family = normalizeLexLang(lang);
+    if (!family || offset <= 0 || this.pieces.length === 0) return LEX_NORMAL;
+    const target = Math.max(0, Math.min(offset, this.totalUtf16));
+    if (this.lexLang !== family) {
+      this.lexLang = family;
+      this.lexStates.length = 0;
+    }
+
+    let acc = 0;
+    let hitIdx = this.pieces.length - 1;
+    let hitRel = this.pieces[hitIdx].len;
+    for (let i = 0; i < this.pieces.length; i++) {
+      const p = this.pieces[i];
+      if (acc + p.len >= target) {
+        hitIdx = i;
+        hitRel = target - acc;
+        break;
+      }
+      acc += p.len;
+    }
+
+    while (this.lexStates.length < hitIdx) {
+      const idx = this.lexStates.length;
+      const prev = idx === 0 ? LEX_NORMAL : this.lexStates[idx - 1];
+      const ps = this.pieceStr(this.pieces[idx]);
+      this.lexStates.push(advanceLexState(family, prev, ps, 0, ps.length));
+    }
+
+    const entry = hitIdx === 0 ? LEX_NORMAL : this.lexStates[hitIdx - 1];
+    if (hitRel === 0) return entry;
+    const p = this.pieces[hitIdx];
+    const src = p.source === 0 ? this.originalChunks[p.idx] : this.addChunks[p.idx];
+    return advanceLexState(family, entry, src, p.start, p.start + hitRel);
+  }
+
+  /** Compare `chunks` against the current piece table without flattening. @param {string[]} chunks */
+  equalsChunks(chunks) {
+    let total = 0;
+    for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+    if (total !== this.totalUtf16) return false;
+    let pi = 0;
+    let pOff = 0;
+    let ci = 0;
+    let cOff = 0;
+    while (pi < this.pieces.length && ci < chunks.length) {
+      const p = this.pieces[pi];
+      const pSrc = p.source === 0 ? this.originalChunks[p.idx] : this.addChunks[p.idx];
+      const pRem = p.len - pOff;
+      const cStr = chunks[ci];
+      const cRem = cStr.length - cOff;
+      const step = Math.min(pRem, cRem);
+      if (step > 0) {
+        const a = pSrc.slice(p.start + pOff, p.start + pOff + step);
+        const b = cStr.slice(cOff, cOff + step);
+        if (a !== b) return false;
+      }
+      pOff += step;
+      cOff += step;
+      if (pOff >= p.len) {
+        pi++;
+        pOff = 0;
+      }
+      if (cOff >= cStr.length) {
+        ci++;
+        cOff = 0;
+      }
+    }
+    return pi === this.pieces.length && ci === chunks.length;
   }
 
   /** @param {Piece} p */
@@ -293,8 +404,9 @@ class WorkerPieceDoc {
    * @param {number} maxChars
    * @param {boolean} snapLine
    * @param {number | null} targetLine
+   * @param {string} [lexLang]
    */
-  window(centerUtf16, maxChars, snapLine, targetLine) {
+  window(centerUtf16, maxChars, snapLine, targetLine, lexLang = "") {
     const cap = Math.max(4096, Math.min(maxChars || 65536, 256 * 1024));
     const center =
       typeof targetLine === "number"
@@ -330,6 +442,7 @@ class WorkerPieceDoc {
     winEnd = Math.max(winStart, this.alignOffset(winEnd));
     const text = this.slice(winStart, winEnd);
     const lc = this.lineColAt(winStart);
+    const startLexState = lexLang ? this.lexStateAt(lexLang, winStart) : LEX_NORMAL;
 
     let maxInWin = 0;
     let pos = 0;
@@ -340,8 +453,9 @@ class WorkerPieceDoc {
       if (nl < 0) break;
       pos = nl + 1;
     }
-    const isLongLine =
-      lc.col > 1 || maxInWin > LONG_LINE_MARK || this.maxLineUtf16 > LONG_LINE_MARK;
+    // Scope long-line sizing to the active window so one giant string value in
+    // a 500k-line formatted JSON file never shrinks unrelated multi-line views.
+    const isLongLine = lc.col > 1 || maxInWin > LONG_LINE_MARK;
 
     return {
       text,
@@ -357,6 +471,7 @@ class WorkerPieceDoc {
       canUndo: this.undoStack.length > 0,
       canRedo: this.redoStack.length > 0,
       isLongLine,
+      startLexState,
     };
   }
 
@@ -402,6 +517,8 @@ class WorkerPieceDoc {
 
     let acc = 0;
     let inserted = false;
+    /** @type {number | null} */
+    let firstDirty = null;
     for (let i = 0; i < this.pieces.length; i++) {
       const p = this.pieces[i];
       const pStart = acc;
@@ -411,6 +528,9 @@ class WorkerPieceDoc {
       if (pEnd <= a) {
         pushCoalesced(p);
         continue;
+      }
+      if (firstDirty === null) {
+        firstDirty = Math.max(0, next.length - 1);
       }
       if (pStart >= b) {
         if (!inserted) {
@@ -450,9 +570,15 @@ class WorkerPieceDoc {
         });
       }
     }
-    if (!inserted && newPiece) pushCoalesced(newPiece);
+    if (!inserted && newPiece) {
+      if (firstDirty === null) firstDirty = Math.max(0, next.length - 1);
+      pushCoalesced(newPiece);
+    }
 
     this.pieces = next;
+    if (firstDirty !== null && firstDirty < this.lexStates.length) {
+      this.lexStates.length = firstDirty;
+    }
     let totalUtf16 = 0;
     let totalNl = 0;
     for (let i = 0; i < this.pieces.length; i++) {
@@ -509,6 +635,7 @@ class WorkerPieceDoc {
     if (coalesceable && this.undoStack.length > 0) {
       const top = this.undoStack[this.undoStack.length - 1];
       if (
+        !top.snapshot &&
         top.coalesceable &&
         now - top.timestamp <= UNDO_COALESCE_MS &&
         top.redoOps.length === 1 &&
@@ -558,38 +685,198 @@ class WorkerPieceDoc {
     return this.editResult();
   }
 
-  /** @param {number} maxChars */
-  undo(maxChars) {
+  /** Swap active piece buffers with a snapshot undo entry in O(1). @param {SnapshotUndoEntry} snap */
+  swapSnapshot(snap) {
+    const tmpOrig = this.originalChunks;
+    const tmpAdd = this.addChunks;
+    const tmpPieces = this.pieces;
+    const tmpMax = this.maxLineUtf16;
+    const tmpBytes = this.totalBytes;
+
+    this.originalChunks = snap.altOriginal;
+    this.addChunks = snap.altAdd;
+    this.pieces = snap.altPieces;
+    this.maxLineUtf16 = snap.altMaxLine;
+    this.totalBytes = snap.altBytes;
+
+    snap.altOriginal = tmpOrig;
+    snap.altAdd = tmpAdd;
+    snap.altPieces = tmpPieces;
+    snap.altMaxLine = tmpMax;
+    snap.altBytes = tmpBytes;
+
+    let totalUtf16 = 0;
+    let totalNl = 0;
+    for (let i = 0; i < this.pieces.length; i++) {
+      totalUtf16 += this.pieces[i].len;
+      totalNl += this.pieces[i].newlines;
+    }
+    this.totalUtf16 = totalUtf16;
+    this.totalLines = totalNl + 1;
+    this.lexStates.length = 0;
+  }
+
+  /** @param {number} maxChars @param {string} [lexLang] */
+  undo(maxChars, lexLang = "") {
     const entry = this.undoStack.pop();
     if (!entry) return this.emptyUndoRedo();
-    for (const op of entry.undoOps) {
-      this.replaceRaw(op.pos, op.pos + op.removeLen, op.insert);
+    let cursor = 0;
+    if (entry.snapshot) {
+      this.swapSnapshot(entry);
+      cursor = Math.min(entry.beforeCursor, this.totalUtf16);
+    } else {
+      for (const op of entry.undoOps) {
+        this.replaceRaw(op.pos, op.pos + op.removeLen, op.insert);
+      }
+      cursor = Math.min(entry.beforeCursor, this.totalUtf16);
     }
-    const cursor = Math.min(entry.beforeCursor, this.totalUtf16);
     this.redoStack.push(entry);
     this.dirty = this.cleanUndoDepth !== this.undoStack.length;
     return {
       ok: true,
       cursorUtf16: cursor,
-      window: this.window(cursor, maxChars, true, null),
+      window: this.window(cursor, maxChars, true, null, lexLang),
       ...this.editResult(),
     };
   }
 
-  /** @param {number} maxChars */
-  redo(maxChars) {
+  /** @param {number} maxChars @param {string} [lexLang] */
+  redo(maxChars, lexLang = "") {
     const entry = this.redoStack.pop();
     if (!entry) return this.emptyUndoRedo();
-    for (const op of entry.redoOps) {
-      this.replaceRaw(op.pos, op.pos + op.removeLen, op.insert);
+    let cursor = 0;
+    if (entry.snapshot) {
+      this.swapSnapshot(entry);
+      cursor = Math.min(entry.afterCursor, this.totalUtf16);
+    } else {
+      for (const op of entry.redoOps) {
+        this.replaceRaw(op.pos, op.pos + op.removeLen, op.insert);
+      }
+      cursor = Math.min(entry.afterCursor, this.totalUtf16);
     }
-    const cursor = Math.min(entry.afterCursor, this.totalUtf16);
     this.undoStack.push(entry);
     this.dirty = this.cleanUndoDepth !== this.undoStack.length;
     return {
       ok: true,
       cursorUtf16: cursor,
-      window: this.window(cursor, maxChars, true, null),
+      window: this.window(cursor, maxChars, true, null, lexLang),
+      ...this.editResult(),
+    };
+  }
+
+  /**
+   * Stream-format across all pieces with progress and cancellation.
+   * Drops format undo above WORKER_FORMAT_UNDO_MAX_BYTES so old chunks are
+   * freed promptly in browser/phone memory.
+   * @param {string} lang
+   * @param {number} cursorUtf16
+   * @param {number} maxChars
+   * @param {string} formatId
+   */
+  async formatDoc(lang, cursorUtf16, maxChars, formatId) {
+    /** @type {string[]} */
+    const outChunks = [];
+    const formatter = createStreamFormatter(lang, (out) => {
+      if (out) appendChunks(outChunks, out);
+    });
+    if (!formatter) {
+      return {
+        changed: false,
+        window: this.window(cursorUtf16, maxChars, true, null, lang),
+        maxLineUtf16: this.maxLineUtf16,
+        ...this.editResult(),
+      };
+    }
+
+    const total = this.totalUtf16;
+    let processed = 0;
+    let lastEmit = 0;
+    postProgress(formatId, 0, total);
+
+    for (let i = 0; i < this.pieces.length; i++) {
+      if (cancelledOpens.has(formatId)) {
+        cancelledOpens.delete(formatId);
+        throw new Error("cancelled");
+      }
+      const ps = this.pieceStr(this.pieces[i]);
+      formatter.push(ps);
+      processed += ps.length;
+
+      const now = performance.now();
+      if (now - lastEmit >= PROGRESS_INTERVAL_MS) {
+        lastEmit = now;
+        postProgress(formatId, Math.min(processed, total), total);
+        // Yield so cancel messages arrive promptly.
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    formatter.finish();
+
+    if (cancelledOpens.has(formatId)) {
+      cancelledOpens.delete(formatId);
+      throw new Error("cancelled");
+    }
+
+    if (this.equalsChunks(outChunks)) {
+      postProgress(formatId, total, total);
+      return {
+        changed: false,
+        window: this.window(cursorUtf16, maxChars, true, null, lang),
+        maxLineUtf16: this.maxLineUtf16,
+        ...this.editResult(),
+      };
+    }
+
+    const prevOrig = this.originalChunks;
+    const prevAdd = this.addChunks;
+    const prevPieces = this.pieces;
+    const prevMaxLine = this.maxLineUtf16;
+    const prevBytes = this.totalBytes;
+    const prevUtf16 = this.totalUtf16;
+    const beforeCursor = Math.max(0, Math.min(cursorUtf16, prevUtf16));
+
+    this.initFromChunks(outChunks);
+    const deltaChars = this.totalUtf16 - prevUtf16;
+    this.totalBytes = Math.max(0, prevBytes + deltaChars);
+    const afterCursor =
+      prevUtf16 > 0 ? Math.round((beforeCursor / prevUtf16) * this.totalUtf16) : 0;
+
+    this.redoStack.length = 0;
+    if (prevBytes <= WORKER_FORMAT_UNDO_MAX_BYTES && this.totalBytes <= WORKER_FORMAT_UNDO_MAX_BYTES) {
+      if (this.undoStack.some((e) => e.snapshot)) {
+        this.undoStack = this.undoStack.filter((e) => !e.snapshot);
+        this.cleanUndoDepth = null;
+      }
+      if (this.cleanUndoDepth !== null && this.cleanUndoDepth > this.undoStack.length) {
+        this.cleanUndoDepth = null;
+      }
+      this.undoStack.push({
+        snapshot: true,
+        altOriginal: prevOrig,
+        altAdd: prevAdd,
+        altPieces: prevPieces,
+        altMaxLine: prevMaxLine,
+        altBytes: prevBytes,
+        beforeCursor,
+        afterCursor,
+      });
+      this.dirty = this.cleanUndoDepth !== this.undoStack.length;
+    } else {
+      // Drop undo history above 16 MB so GC immediately reclaims old chunks.
+      this.undoStack.length = 0;
+      this.cleanUndoDepth = null;
+      this.dirty = true;
+    }
+
+    postProgress(formatId, total, total);
+    const nextCap =
+      this.totalLines <= 50 && this.maxLineUtf16 > LONG_LINE_MARK
+        ? Math.min(maxChars, 48 * 1024)
+        : maxChars;
+    return {
+      changed: true,
+      window: this.window(afterCursor, nextCap, true, null, lang),
+      maxLineUtf16: this.maxLineUtf16,
       ...this.editResult(),
     };
   }
@@ -721,12 +1008,13 @@ class WorkerPieceDoc {
    * @param {boolean} matchCase
    * @param {number} centerUtf16
    * @param {number} maxChars
+   * @param {string} [lexLang]
    */
-  replaceAll(query, replacement, matchCase, centerUtf16, maxChars) {
+  replaceAll(query, replacement, matchCase, centerUtf16, maxChars, lexLang = "") {
     if (!query) {
       return {
         replaced: 0,
-        window: this.window(centerUtf16, maxChars, true, null),
+        window: this.window(centerUtf16, maxChars, true, null, lexLang),
         ...this.editResult(),
       };
     }
@@ -762,7 +1050,7 @@ class WorkerPieceDoc {
     if (hits.length > 0) this.applyEdits(hits);
     return {
       replaced: hits.length,
-      window: this.window(Math.min(centerUtf16, this.totalUtf16), maxChars, true, null),
+      window: this.window(Math.min(centerUtf16, this.totalUtf16), maxChars, true, null, lexLang),
       ...this.editResult(),
     };
   }
@@ -980,14 +1268,15 @@ self.addEventListener("message", async (event) => {
           msg.centerUtf16 ?? 0,
           msg.maxChars ?? 64 * 1024,
           msg.snapLine !== false,
-          typeof msg.targetLine === "number" ? msg.targetLine : null
+          typeof msg.targetLine === "number" ? msg.targetLine : null,
+          msg.lexLang || ""
         );
       } else if (op === "edit") {
         result = doc.applyEdits(msg.edits || []);
       } else if (op === "undo") {
-        result = doc.undo(msg.maxChars ?? 64 * 1024);
+        result = doc.undo(msg.maxChars ?? 64 * 1024, msg.lexLang || "");
       } else if (op === "redo") {
-        result = doc.redo(msg.maxChars ?? 64 * 1024);
+        result = doc.redo(msg.maxChars ?? 64 * 1024, msg.lexLang || "");
       } else if (op === "search") {
         const myGen = ++doc.searchGen;
         result = doc.search(
@@ -1005,7 +1294,15 @@ self.addEventListener("message", async (event) => {
           msg.replacement || "",
           Boolean(msg.matchCase),
           msg.centerUtf16 ?? 0,
-          msg.maxChars ?? 64 * 1024
+          msg.maxChars ?? 64 * 1024,
+          msg.lexLang || ""
+        );
+      } else if (op === "format") {
+        result = await doc.formatDoc(
+          msg.lang || "",
+          msg.cursorUtf16 ?? 0,
+          msg.maxChars ?? 96 * 1024,
+          msg.formatId || ""
         );
       } else if (op === "exportChunk") {
         const chunk = doc.exportChunk(msg.startPiece ?? 0);

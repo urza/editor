@@ -178,7 +178,7 @@ export const sortLines = (view) => {
  * Give the transforms their command ids, for the shell's Edit menu. Each
  * runs on the live view and focuses it: a menu click lands with the focus
  * on the menu, and the editor is where the result shows.
- * @param {{view: EditorView}} editor The editor controller.
+ * @param {{view: EditorView, formatDocument?: () => any}} editor The editor controller.
  */
 export function mountTransforms(editor) {
   /** @type {[string, string, Command][]} */
@@ -202,6 +202,13 @@ export function mountTransforms(editor) {
         editor.view.focus();
         return command(editor.view);
       },
+    });
+  }
+  if (editor.formatDocument) {
+    register({
+      id: "edit.formatDocument",
+      title: "Format document",
+      run: () => editor.formatDocument?.(),
     });
   }
 }

@@ -8,6 +8,7 @@
 //! disk root here and opens in the page (architecture.md §24).
 
 mod bigfile;
+mod bigfile_lang;
 mod debug;
 mod disk;
 mod update;
@@ -75,6 +76,7 @@ const EDIT_CASE: [(&str, &str); 4] = [
     ("edit.swapCase", "Swap Case"),
 ];
 const EDIT_SORT: (&str, &str) = ("edit.sortLines", "Sort Lines");
+const EDIT_FORMAT: (&str, &str) = ("edit.formatDocument", "Format Document");
 
 /// A menu id the page runs as a command, in the focused window.
 fn is_page_command(id: &str) -> bool {
@@ -83,7 +85,7 @@ fn is_page_command(id: &str) -> bool {
         || EDIT_LINE
             .iter()
             .chain(EDIT_CASE.iter())
-            .chain(std::iter::once(&EDIT_SORT))
+            .chain([EDIT_SORT, EDIT_FORMAT].iter())
             .any(|(command, _)| *command == id)
 }
 
@@ -200,7 +202,8 @@ pub fn run() {
             bigfile::bigfile_replace_all,
             bigfile::bigfile_save,
             bigfile::bigfile_close,
-            bigfile::bigfile_read_range
+            bigfile::bigfile_read_range,
+            bigfile::bigfile_format
         ])
         .menu(build_menu)
         .on_menu_event(|app, event| {
@@ -359,6 +362,8 @@ fn desktop_marker_js(platform: &str, version: &str, hostname: &str) -> String {
         // This shell has the native Rust large-file piece-table engine
         // (bigfile_* commands and bigfile.progress events).
         "largeFiles": true,
+        // This shell supports bigfile_format and lexLang on bigfile_window.
+        "largeFileFormat": true,
         // This shell has disk_open_default, disk_write_bytes, disk_mkdir, and disk_remove_dir.
         "openDefault": true,
         "dirOps": true,
@@ -843,6 +848,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&line)
         .item(&case)
         .text(EDIT_SORT.0, EDIT_SORT.1)
+        .text(EDIT_FORMAT.0, EDIT_FORMAT.1)
         .build()?;
     menu = menu.item(&edit);
     // View: the editor switches a desktop wants on a menu. `checked(true)` is

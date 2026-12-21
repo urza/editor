@@ -42,9 +42,11 @@ import { twemoji } from "./emoji.js";
 import { marks } from "./markdown.js";
 import { noteSpellOff, relintAll, spellcheck } from "./spellcheck.js";
 import { joinLines, lowerCase, upperCase } from "./transform.js";
+import { formatText, isFormattableLang } from "./formatters.js";
 import {
   JSON_PARSE_LIMIT,
   PLAIN_SIZE_LIMIT,
+  detectFromName,
   docHasGiantNonBlankBlock,
   extensionForLang,
   langCompartment,
@@ -201,14 +203,33 @@ export const marianaHighlight = HighlightStyle.define([
 ]);
 
 /**
- * Visual Studio's Ctrl+K, Ctrl+D (user request, 2026-10-17): every line
- * reindented by the language's rules, a tab per level (indentUnit below).
- * Markdown and plain text declare no indentation, so a note comes through
- * untouched; code (JS, CSS, HTML, JSON, the clike modes) is reindented.
- * @type {import("@codemirror/view").Command}
+ * Visual Studio's Ctrl+K, Ctrl+D (user request, 2026-10-17): format code
+ * modes (JSON, JS/TS/JSX/TSX, HTML, CSS, C#) with built-in token formatters
+ * using "\t" indentation so minified single-line files break onto lines too.
+ * Markdown and plain text fall back to CodeMirror's indentRange (a no-op on
+ * prose).
+ * @param {EditorView} view
+ * @param {string} [lang]
  */
-const formatDocument = (view) => {
+function runFormatOnView(view, lang) {
   if (view.state.readOnly) return false;
+  if (lang && isFormattableLang(lang)) {
+    const text = view.state.doc.toString();
+    const formatted = formatText(lang, text);
+    if (formatted === text) return true;
+    const head = view.state.selection.main.head;
+    const nextHead =
+      text.length > 0
+        ? Math.min(formatted.length, Math.round((head / text.length) * formatted.length))
+        : 0;
+    view.dispatch({
+      changes: { from: 0, to: text.length, insert: formatted },
+      selection: { anchor: nextHead },
+      userEvent: "input.format",
+      scrollIntoView: true,
+    });
+    return true;
+  }
   const end = view.state.doc.length;
   // The parser stops a little past the viewport, and indentRange skips every
   // line the tree does not reach. Parse to the end first; the empty dispatch
@@ -218,7 +239,7 @@ const formatDocument = (view) => {
   const changes = indentRange(view.state, 0, end);
   if (!changes.empty) view.dispatch({ changes, userEvent: "indent" });
   return true;
-};
+}
 
 /**
  * Word wrap, one value for the window. ui/wordwrap.js owns the setting and
@@ -251,8 +272,9 @@ function isBlankDoc(doc) {
  *   large enough to redefine what the buffer is. See pasteDominates.
  * @param {() => readonly string[] | undefined} [spellOff] See createEditorState.
  * @param {() => void} [onLeaveLine1] Fires when the main cursor leaves line 1.
+ * @param {(doc: import("@codemirror/state").Text) => string} [getFormatLang]
  */
-function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1) {
+function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1, getFormatLang) {
   return [
     // The spellcheck languages of this note (spellcheck.js). Absent for a
     // state that belongs to no note: both languages are then on.
@@ -285,7 +307,10 @@ function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLi
       // (sidebar.focus, ui/sidebar.js), and a mode that silently turns Tab
       // into "move focus" would look like the old Tab bug coming back.
       { key: "Ctrl-m", run: cursorMatchingBracket, shift: selectMatchingBracket },
-      { key: "Mod-k Mod-d", run: formatDocument },
+      {
+        key: "Mod-k Mod-d",
+        run: (view) => runFormatOnView(view, getFormatLang ? getFormatLang(view.state.doc) : lang),
+      },
       // Add diacritics (.work/mixed-spellcheck/plan.md). Two different
       // letters on purpose: the second command sends text to a model, and a
       // slip of the Shift key must not start it. Not Mod-k Mod-h: on a Mac
@@ -394,11 +419,12 @@ function baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLi
  * @param {() => readonly string[] | undefined} [spellOff] Reads the note's
  *   switched-off spellcheck languages when a pass runs.
  * @param {() => void} [onLeaveLine1]
+ * @param {(doc: import("@codemirror/state").Text) => string} [getFormatLang]
  */
-export function createEditorState(content, lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1) {
+export function createEditorState(content, lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1, getFormatLang) {
   return EditorState.create({
     doc: content || "",
-    extensions: baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1),
+    extensions: baseExtensions(lang, onDocChanged, onDominantPaste, spellOff, onLeaveLine1, getFormatLang),
   });
 }
 
@@ -656,6 +682,21 @@ export function mountEditor(host, store) {
   /** @type {Reveal | null} */
   let pendingReveal = null;
 
+  /**
+   * Resolve the true language for formatting buffer `id`, ignoring any
+   * temporary `autoPlainIds` parser fallback so a 2 MB `.json` file still
+   * formats as JSON.
+   * @param {string} id
+   * @param {import("@codemirror/state").Text} doc
+   */
+  function formatLangFor(id, doc) {
+    const record = store.get(id);
+    if (record?.lang && record.langSource === "user") return record.lang;
+    if (record?.file?.name) return detectFromName(record.file.name);
+    if (record?.lang && isFormattableLang(record.lang)) return record.lang;
+    return sniff(doc.sliceString(0, JSON_PARSE_LIMIT + 4096), doc.length);
+  }
+
   /** @param {string} id @param {string} text */
   function realState(id, text) {
     const record = store.get(id);
@@ -681,7 +722,8 @@ export function mountEditor(host, store) {
       (doc) => detectAfterPaste(id, doc),
       // Read by id, as detectAfterPaste does, never through store.activeId.
       () => store.get(id)?.spellOff,
-      () => store.notifyLine1Exit?.(id)
+      () => store.notifyLine1Exit?.(id),
+      (doc) => formatLangFor(id, doc)
     );
   }
 
@@ -1096,6 +1138,10 @@ export function mountEditor(host, store) {
   store.events.addEventListener("lang", (event) => {
     const { id, lang } = /** @type {CustomEvent} */ (event).detail;
     autoPlainIds.delete(id);
+    if (largeFiles.has(id)) {
+      largeView.setLang(id, lang);
+      return;
+    }
     // A parked buffer gets the same reconfiguration applied to its cached
     // state. Without this it would keep the old mode until it is evicted,
     // because stateFor only builds a state once.
@@ -1153,11 +1199,23 @@ export function mountEditor(host, store) {
     largeView.onWordWrapChanged();
   }
 
+  /** Format the active note (normal CodeMirror or large-file streaming session). */
+  function formatDocument() {
+    const id = store.activeId;
+    if (id && largeView.isActive(id)) {
+      return largeView.formatDocument();
+    }
+    view.focus();
+    const lang = id ? formatLangFor(id, view.state.doc) : "plain";
+    return runFormatOnView(view, lang);
+  }
+
   return {
     view,
     states,
     reveal,
     setWordWrap,
+    formatDocument,
     awaitDecode: () => decodingDone,
     largeFiles,
     largeView,
