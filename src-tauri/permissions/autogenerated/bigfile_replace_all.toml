@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bigfile-replace-all"
+description = "Enables the bigfile_replace_all command without any pre-configured scope."
+commands.allow = ["bigfile_replace_all"]
+
+[[permission]]
+identifier = "deny-bigfile-replace-all"
+description = "Denies the bigfile_replace_all command without any pre-configured scope."
+commands.deny = ["bigfile_replace_all"]

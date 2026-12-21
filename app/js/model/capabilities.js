@@ -42,6 +42,12 @@ export const canReveal =
 export const hasShellUpdater =
   isDesktop && /** @type {any} */ (window).vrttiDesktop?.updater === true;
 
+// Native Rust large-file piece-table engine (`bigfile_*` commands and
+// `bigfile.progress` events). Older desktop shells fall back automatically to
+// the Web Worker piece-table backend.
+export const hasNativeLargeFiles =
+  isDesktop && /** @type {any} */ (window).vrttiDesktop?.largeFiles === true;
+
 // "Can this device open files and folders at all?" Every gate about disk asks
 // this one, because the shell reaches disk through Rust and needs no browser
 // API (architecture.md §17). hasFileSystemAccess stays the narrower fact, and

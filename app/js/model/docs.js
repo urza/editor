@@ -170,7 +170,10 @@ export function firstLineTitle(text) {
     }
   }
   if (start < 0) return "";
-  const end = nl < 0 ? text.length : nl;
+  // Bound the slice so a 57 MB single-line file never copies or trims megabytes
+  // just to compute a 40-char row label.
+  const limitEnd = Math.min(text.length, start + TITLE_MAX + 64);
+  const end = nl < 0 ? limitEnd : Math.min(nl, limitEnd);
   const trimmed = text.slice(start, end).trimEnd();
   return trimmed.length > TITLE_MAX ? trimmed.slice(0, TITLE_MAX) : trimmed;
 }
@@ -184,12 +187,26 @@ export function firstLineTitle(text) {
 function firstLineTitleFromDoc(doc) {
   if (doc.length === 0) return "";
   // Walk rope lines without a character cap so leading blank lines never yield
-  // `firstLine: ""` on a non-empty note.
+  // `firstLine: ""` on a non-empty note, while capping each individual line
+  // slice so a 57 MB line never copies megabytes on every keystroke.
   const iter = doc.iterLines();
   while (!iter.next().done) {
-    const trimmed = iter.value.trim();
-    if (trimmed) {
-      return trimmed.length > TITLE_MAX ? trimmed.slice(0, TITLE_MAX) : trimmed;
+    const line = iter.value;
+    const match = /\S/.exec(line.length > 4096 ? line.slice(0, 4096) : line);
+    if (match) {
+      const slice = line.slice(match.index, match.index + TITLE_MAX + 64).trimEnd();
+      return slice.length > TITLE_MAX ? slice.slice(0, TITLE_MAX) : slice;
+    }
+    if (line.length > 4096) {
+      // Rare: > 4 KB of leading spaces on one line; scan remaining chunks.
+      for (let off = 4096; off < line.length; off += 4096) {
+        const m2 = /\S/.exec(line.slice(off, off + 4096));
+        if (m2) {
+          const idx = off + m2.index;
+          const slice = line.slice(idx, idx + TITLE_MAX + 64).trimEnd();
+          return slice.length > TITLE_MAX ? slice.slice(0, TITLE_MAX) : slice;
+        }
+      }
     }
   }
   return "";
@@ -361,6 +378,111 @@ export function createDocStore({
   const events = new EventTarget();
   /** @type {string | null} */
   let activeId = null;
+
+  /**
+   * Optional large-file session hooks installed by main.js so the document
+   * store can stream-open, flush, reload, and skip huge bodies without
+   * importing editor modules.
+   * @type {{
+   *   shouldStreamFile: (size: number) => boolean,
+   *   startOpen?: (opts: { id: string, name: string, handle: any, size: number, mtime: number }) => void,
+   *   has: (id: string) => boolean,
+   *   isDirty: (id: string) => boolean,
+   *   save: (id: string) => Promise<any>,
+   *   reload: (id: string) => void,
+   *   markConflict: (id: string) => void,
+   *   allIds: () => string[],
+   * } | null}
+   */
+  let largeHooks = null;
+
+  /** @param {typeof largeHooks} hooks */
+  function setLargeFileHooks(hooks) {
+    largeHooks = hooks;
+  }
+
+  /** @param {string} id */
+  function isLargeBuffer(id) {
+    return Boolean(largeHooks?.has(id));
+  }
+
+  /** @param {string} id */
+  function notifyLargeEdit(id) {
+    const record = buffers.get(id);
+    if (!record) return;
+    record.updatedAt = Date.now();
+    if (id === activeId) emit("save", { status: "…" });
+    emit("buffer-edit", { id });
+  }
+
+  /** @param {string} id @param {number} mtime */
+  async function noteLargeSaved(id, mtime) {
+    const record = buffers.get(id);
+    if (!record || !record.file) return;
+    record.file.mtime = mtime;
+    delete record.file.unwritten;
+    needsPermission.delete(record.file.handleId);
+    diskFailed.delete(id);
+    await persist({ ...record });
+    emit("change");
+  }
+
+  /** @param {string} id @param {string} status */
+  function emitLargeSave(id, status) {
+    if (id === activeId) emit("save", { status });
+  }
+
+  /**
+   * Persist an edited large in-memory/scratch note back to IndexedDB (explicit
+   * Save on phone or idle save on desktop browser).
+   * @param {string} id @param {string} text
+   */
+  async function saveLargeMemory(id, text) {
+    const record = buffers.get(id);
+    if (!record) return;
+    record.updatedAt = Date.now();
+    if (record.enc) {
+      if (!keyring.isUnlocked) throw new Error("keyring locked");
+      plain.set(id, text);
+      record.firstLine = firstLineTitle(text);
+      if (!(await encodeForRecord(record))) throw new Error("encode failed");
+    } else {
+      record.content = text;
+      if (record.sync) record.firstLine = firstLineTitle(text);
+    }
+    markDirty(record);
+    await persist({ ...record });
+    emit("change");
+  }
+
+  /**
+   * Stat a file-backed buffer without reading its bytes so the editor can
+   * decide between streaming large-file mode and normal direct open.
+   * @param {string} id
+   */
+  async function statFile(id) {
+    const record = buffers.get(id);
+    const handle = handleFor(record);
+    const name = record?.file ? record.file.name : id;
+    if (!record || !record.file || !handle) {
+      throw new UnavailableError("missing", "no handle for " + name);
+    }
+    try {
+      const file = await handle.getFile();
+      return { size: file.size, mtime: file.lastModified, handle, name: record.file.name };
+    } catch (err) {
+      if (err && err.name === "NotAllowedError") {
+        if (!needsPermission.has(record.file.handleId)) {
+          needsPermission.add(record.file.handleId);
+          emit("change");
+        }
+        throw new UnavailableError("permission", name + ": permission needed", err);
+      }
+      await refreshPermissionFlag(record, err);
+      const missing = err && (err.name === "NotFoundError" || err.code === "notFound");
+      throw new UnavailableError(missing ? "missing" : "error", name + ": " + err, err);
+    }
+  }
 
   /** @param {string} type @param {object} [detail] */
   function emit(type, detail) {
@@ -2437,6 +2559,10 @@ export function createDocStore({
    */
   async function saveNow(id) {
     if (!buffers.has(id)) return;
+    if (largeHooks?.has(id)) {
+      await largeHooks.save(id);
+      return;
+    }
     dropTimers(id);
     await persistNow(id);
   }
@@ -2444,6 +2570,11 @@ export function createDocStore({
   /** Every save still in its debounce (and any in-flight file op), now. */
   async function flushAll() {
     for (const id of [...saveTimers.keys()]) await saveNow(id);
+    if (largeHooks) {
+      for (const id of largeHooks.allIds()) {
+        if (largeHooks.isDirty(id)) await largeHooks.save(id).catch(() => {});
+      }
+    }
     if (fileOps.size > 0) await Promise.all([...fileOps.values()].map((p) => p.catch(() => {})));
   }
 
@@ -3707,13 +3838,31 @@ export function createDocStore({
       await reopen(existing.id);
       return existing;
     }
-    const { content, enc, lastModified: mtime } = await readFileForRecord(handle, handle.name);
+    // Stat before reading so large files open their tab immediately and stream
+    // with a non-blocking progress bar instead of blocking createFromFile.
+    let streamLarge = false;
+    let initialMtime;
+    let initialSize = 0;
+    if (!/\.age$/i.test(handle.name) && largeHooks?.shouldStreamFile) {
+      const file = await handle.getFile();
+      if (largeHooks.shouldStreamFile(file.size)) {
+        streamLarge = true;
+        initialMtime = file.lastModified;
+        initialSize = file.size;
+      }
+    }
     const record = newBufferRecord();
-    // The working copy of the tab this opens; persist keeps it out of the row.
-    record.content = content;
-    if (enc) record.enc = enc;
+    if (streamLarge) {
+      delete record.content;
+    } else {
+      const { content, enc, lastModified: mtime } = await readFileForRecord(handle, handle.name);
+      // The working copy of the tab this opens; persist keeps it out of the row.
+      record.content = content;
+      if (enc) record.enc = enc;
+      initialMtime = mtime;
+    }
     await linkFile(record, handle);
-    if (record.file) record.file.mtime = mtime;
+    if (record.file && initialMtime !== undefined) record.file.mtime = initialMtime;
     // Set here rather than through setLang: the record is not in `buffers`
     // yet, and nothing is listening for it. The first putBuffer below carries
     // the language, so no extra write happens.
@@ -3724,6 +3873,17 @@ export function createDocStore({
     buffers.set(record.id, record);
     await persist({ ...record });
     await workspaces.addTab(record.id);
+    if (streamLarge) {
+      // Start streaming synchronously before activate() so the progress bar
+      // renders on the very first frame without an extra stat round trip.
+      largeHooks?.startOpen?.({
+        id: record.id,
+        name: handle.name,
+        handle,
+        size: initialSize,
+        mtime: initialMtime ?? 0,
+      });
+    }
     activate(record.id);
     emit("change");
     return record;
@@ -6258,6 +6418,25 @@ export function createDocStore({
       }
       const handle = handleFor(record);
       if (!handle || !record.file) continue;
+      if (largeHooks?.has(record.id)) {
+        // Large-file sessions keep the body in Rust/Worker: compare mtime only
+        // so focus/interval polling never pulls 55 MB onto the JS main thread.
+        try {
+          const stat = await lastModified(handle);
+          if (record.file.mtime !== undefined && stat !== record.file.mtime) {
+            if (!largeHooks.isDirty(record.id)) {
+              record.file.mtime = stat;
+              await persist({ ...record });
+              largeHooks.reload(record.id);
+            } else {
+              largeHooks.markConflict(record.id);
+            }
+          }
+        } catch (err) {
+          await refreshPermissionFlag(record, err);
+        }
+        continue;
+      }
       if (typeof record.content !== "string") {
         // A tab never read has no working copy to compare: its next activation
         // reads the file as it is. The active tab may be showing "File not
@@ -6690,6 +6869,10 @@ export function createDocStore({
     if (!record || index < 0) return;
     const visibleBefore = openBuffers().filter(isTabVisible);
     const visIndex = visibleBefore.findIndex((b) => b.id === id);
+    // Flush any dirty large-file edits BEFORE `evict` closes and frees the session.
+    if (largeHooks?.has(id) && largeHooks.isDirty(id)) {
+      await largeHooks.save(id).catch(() => {});
+    }
     // Materialize any live Text rope before `evict` drops the cached EditorState.
     materialize(id);
     emit("evict", { id });
@@ -7131,5 +7314,14 @@ export function createDocStore({
     // For the sync leader, before each push round (§23).
     stampRecentFiles,
     UnavailableError,
+    // Large-file session coordination (editor/largefile.js).
+    setLargeFileHooks,
+    isLargeBuffer,
+    notifyLargeEdit,
+    noteLargeSaved,
+    emitLargeSave,
+    saveLargeMemory,
+    statFile,
+    handleForId: (/** @type {string} */ id) => handleFor(buffers.get(id)),
   };
 }

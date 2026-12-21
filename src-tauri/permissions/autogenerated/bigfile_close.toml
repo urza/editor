@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bigfile-close"
+description = "Enables the bigfile_close command without any pre-configured scope."
+commands.allow = ["bigfile_close"]
+
+[[permission]]
+identifier = "deny-bigfile-close"
+description = "Denies the bigfile_close command without any pre-configured scope."
+commands.deny = ["bigfile_close"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bigfile-read-range"
+description = "Enables the bigfile_read_range command without any pre-configured scope."
+commands.allow = ["bigfile_read_range"]
+
+[[permission]]
+identifier = "deny-bigfile-read-range"
+description = "Denies the bigfile_read_range command without any pre-configured scope."
+commands.deny = ["bigfile_read_range"]

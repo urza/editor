@@ -17,6 +17,7 @@ import { getUpdateView, updateEvents } from "../model/updates.js";
 import { events as spellEvents, isEnabled } from "../editor/spellcheck.js";
 import { editorEvents } from "../editor/editor.js";
 import { activeLangs } from "../editor/mixed.js";
+import { formatBytes } from "../editor/largefile.js";
 import { countWordsInDoc, deviceLabel, positionText, readTime, stateSign } from "./statustext.js";
 import { LIMITS } from "../model/timelimit.js";
 import { ZOOM } from "./zoom.js";
@@ -40,6 +41,9 @@ const COUNT_DELAY = 250;
 // Above this size, both initial document counts and selection counts debounce
 // so opening or pressing Ctrl+A in a multi-MB file never blocks the frame.
 const SYNC_COUNT_LIMIT = 20000;
+// Above 1 MB, skip full-document main-thread regex word counting (which blocks
+// 250-320 ms on desktop and >1 s on phone) and show exact size instead.
+const WORD_COUNT_LIMIT = 1000000;
 
 /**
  * @param {ReturnType<import("../model/docs.js").createDocStore>} store
@@ -47,8 +51,9 @@ const SYNC_COUNT_LIMIT = 20000;
  * @param {ReturnType<import("./zoom.js").mountZoom>} zoom
  * @param {import("@codemirror/view").EditorView} view
  * @param {import("../crypto/keyring.js").KeyRing} [keyring]
+ * @param {{ getLargeStatus?: () => any, onLargeJump?: () => void }} [largeOpts]
  */
-export function mountStatusbar(store, sync, zoom, view, keyring) {
+export function mountStatusbar(store, sync, zoom, view, keyring, largeOpts = {}) {
   const statusDevice = /** @type {HTMLElement} */ (document.getElementById("status-device"));
   const statusPos = /** @type {HTMLElement} */ (document.getElementById("status-pos"));
   const statusState = /** @type {HTMLElement} */ (document.getElementById("status-state"));
@@ -97,13 +102,42 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
   let selCountTimer;
 
   function renderPos() {
+    const large = largeOpts.getLargeStatus?.();
+    if (large) {
+      clearTimeout(countTimer);
+      clearTimeout(selCountTimer);
+      countTimer = undefined;
+      selCountTimer = undefined;
+      if (large.loading) {
+        statusPos.textContent = large.text || "";
+        statusPos.title = "";
+        statusPos.style.cursor = "";
+        return;
+      }
+      const sizeLabel =
+        formatBytes(large.totalBytes) + (large.readOnly ? " · Read-only" : "");
+      statusPos.textContent = positionText({
+        line: large.line,
+        column: large.column,
+        selections: 1,
+        sizeLabel,
+        selected: large.selected,
+      });
+      statusPos.title = "Click or press Ctrl+G to jump to line or offset";
+      statusPos.style.cursor = "pointer";
+      return;
+    }
+    statusPos.title = "";
+    statusPos.style.cursor = "";
+
     const state = view.state;
     // The locked placeholder is not a document: no position to report.
     if (state.readOnly) {
       statusPos.textContent = "";
       return;
     }
-    if (countedDoc !== state.doc && countTimer === undefined) {
+    const skipWords = state.doc.length > WORD_COUNT_LIMIT;
+    if (!skipWords && countedDoc !== state.doc && countTimer === undefined) {
       // Small notes count at once so they never open with 0; large notes wait
       // for the debounce so multi-MB opens stay instantaneous.
       if (countedDoc === null && state.doc.length <= SYNC_COUNT_LIMIT) {
@@ -113,37 +147,40 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
     }
     const main = state.selection.main;
     const line = state.doc.lineAt(main.head);
-    /** @type {{ lines: number, chars: number, words: number } | undefined} */
+    /** @type {{ lines: number, chars: number, words?: number } | undefined} */
     let selected;
     if (!main.empty) {
       const chars = main.to - main.from;
-      let selWords = 0;
-      if (
-        cachedSel &&
-        cachedSel.doc === state.doc &&
-        cachedSel.from === main.from &&
-        cachedSel.to === main.to
-      ) {
-        selWords = cachedSel.words;
-      } else if (chars <= SYNC_COUNT_LIMIT) {
-        selWords = countWordsInDoc(state.doc, main.from, main.to);
-        cachedSel = { doc: state.doc, from: main.from, to: main.to, words: selWords };
-      } else {
-        selWords = cachedSel?.words ?? 0;
-        clearTimeout(selCountTimer);
-        selCountTimer = setTimeout(() => {
-          selCountTimer = undefined;
-          const cur = view.state;
-          const m = cur.selection.main;
-          if (m.empty) return;
-          cachedSel = {
-            doc: cur.doc,
-            from: m.from,
-            to: m.to,
-            words: countWordsInDoc(cur.doc, m.from, m.to),
-          };
-          renderPos();
-        }, COUNT_DELAY);
+      /** @type {number | undefined} */
+      let selWords;
+      if (chars <= WORD_COUNT_LIMIT) {
+        if (
+          cachedSel &&
+          cachedSel.doc === state.doc &&
+          cachedSel.from === main.from &&
+          cachedSel.to === main.to
+        ) {
+          selWords = cachedSel.words;
+        } else if (chars <= SYNC_COUNT_LIMIT) {
+          selWords = countWordsInDoc(state.doc, main.from, main.to);
+          cachedSel = { doc: state.doc, from: main.from, to: main.to, words: selWords };
+        } else {
+          selWords = cachedSel?.words ?? 0;
+          clearTimeout(selCountTimer);
+          selCountTimer = setTimeout(() => {
+            selCountTimer = undefined;
+            const cur = view.state;
+            const m = cur.selection.main;
+            if (m.empty || m.to - m.from > WORD_COUNT_LIMIT) return;
+            cachedSel = {
+              doc: cur.doc,
+              from: m.from,
+              to: m.to,
+              words: countWordsInDoc(cur.doc, m.from, m.to),
+            };
+            renderPos();
+          }, COUNT_DELAY);
+        }
       }
       selected = {
         lines: state.doc.lineAt(main.to).number - state.doc.lineAt(main.from).number + 1,
@@ -157,14 +194,22 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
     statusPos.textContent = positionText({
       line: line.number,
       column: main.head - line.from + 1,
-      words,
+      words: skipWords ? undefined : words,
+      sizeLabel: skipWords ? formatBytes(state.doc.length) : undefined,
       selections: state.selection.ranges.length,
       selected,
     });
   }
 
+  statusPos.addEventListener("click", () => {
+    if (largeOpts.getLargeStatus?.() && !largeOpts.getLargeStatus?.().loading) {
+      largeOpts.onLargeJump?.();
+    }
+  });
+
   function count() {
     countTimer = undefined;
+    if (view.state.doc.length > WORD_COUNT_LIMIT) return;
     countedDoc = view.state.doc;
     words = countWordsInDoc(countedDoc);
     renderPos();
@@ -341,7 +386,8 @@ export function mountStatusbar(store, sync, zoom, view, keyring) {
   // ---- Ask model (vllm) -----------------------------------------------------
 
   function renderModel() {
-    const editable = Boolean(store.activeId) && !view.state.readOnly;
+    const editable =
+      Boolean(store.activeId) && !view.state.readOnly && !largeOpts.getLargeStatus?.();
     statusModel.hidden = !editable || !sync?.hasModel;
     if (!statusModel.hidden) {
       const sel = view.state.selection;

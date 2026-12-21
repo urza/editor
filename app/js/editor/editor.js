@@ -53,6 +53,8 @@ import {
   shouldAutoPlain,
   sniff,
 } from "./lang.js";
+import { createLargeFileManager, isLargeDiskSize, isLargeText } from "./largefile.js";
+import { mountLargeView } from "./largeview.js";
 
 // "update" on every change of the text or the selection in a note, for the
 // status bar's position and word count. An event and not a callback in each
@@ -456,6 +458,55 @@ export function createLockedState(text = LOCKED_TEXT) {
 export function mountEditor(host, store) {
   const view = new EditorView({ parent: host });
   const states = new Map(); // id -> EditorState
+  const largeFiles = createLargeFileManager();
+
+  /** @param {string} id Re-stream an open large disk file after an external change. */
+  function reloadLargeDisk(id) {
+    const record = store.get(id);
+    if (!record || !record.file) return;
+    void store.statFile(id).then(
+      (stat) => {
+        largeFiles.openDiskFile({
+          id,
+          name: stat.name,
+          handle: stat.handle,
+          size: stat.size,
+          mtime: stat.mtime,
+        });
+        if (id === store.activeId) largeView.activate(id);
+      },
+      (err) => console.log("[vrtti] largefile reload stat failed", id, err)
+    );
+  }
+
+  const largeView = mountLargeView({
+    host,
+    view,
+    store,
+    largeFiles,
+    editorEvents,
+    marianaTheme,
+    wrapCompartment,
+    wrapExtension,
+    onBeforeSaveMemory: (id, text) => store.saveLargeMemory(id, text),
+    onReloadDisk: reloadLargeDisk,
+  });
+
+  store.setLargeFileHooks?.({
+    shouldStreamFile: (size) => isLargeDiskSize(size),
+    startOpen: (opts) => largeFiles.openDiskFile(opts),
+    has: (id) => largeFiles.has(id),
+    isDirty: (id) => Boolean(largeFiles.get(id)?.dirty),
+    save: (id) => largeView.saveSession(id),
+    reload: reloadLargeDisk,
+    markConflict: (id) => {
+      const s = largeFiles.get(id);
+      if (!s) return;
+      s.externalConflict = true;
+      largeFiles.events.dispatchEvent(new CustomEvent("conflict", { detail: { id, session: s } }));
+    },
+    allIds: () => largeFiles.all().map((s) => s.id),
+  });
   // id -> scroll snapshot effect, parked next to the state. A state carries no
   // scroll position: setState() swaps the document inside the one scroller,
   // and the scroller keeps whatever offset the previous buffer left it at. So
@@ -666,13 +717,96 @@ export function mountEditor(host, store) {
   /** @param {string} id Put a buffer on screen, placeholder or document. */
   function reactivate(id) {
     if (decodingId === id) return;
-    view.setState(stateFor(id));
+    if (largeFiles.has(id)) {
+      placeholderId = null;
+      largeView.activate(id);
+      return;
+    }
+    const next = stateFor(id);
+    if (next) view.setState(next);
+  }
+
+  /**
+   * Decide how to load an unread plain disk file: stat first so files above the
+   * large-file threshold stream with a progress bar into Rust/Worker instead of
+   * reading 55+ MB whole through `store.textOf()`.
+   * @param {string} id
+   * @param {any} record
+   */
+  function startFileOpen(id, record) {
+    placeholderId = id;
+    decodingId = id;
+    const gen = generation;
+    decodingDone = store.statFile(id).then(
+      async (stat) => {
+        if (gen !== generation) {
+          if (decodingId === id) decodingId = null;
+          return;
+        }
+        if (isLargeDiskSize(stat.size)) {
+          if (decodingId === id) decodingId = null;
+          largeFiles.openDiskFile({
+            id,
+            name: stat.name,
+            handle: stat.handle,
+            size: stat.size,
+            mtime: stat.mtime,
+          });
+          if (id === store.activeId) {
+            placeholderId = null;
+            largeView.activate(id);
+          }
+          return;
+        }
+        const decoded = await store.textOf(id);
+        if (decodingId === id) decodingId = null;
+        if (gen !== generation) return;
+        if (isLargeText(decoded)) {
+          largeFiles.openMemoryText({
+            id,
+            name: stat.name,
+            text: decoded,
+            handle: stat.handle,
+            mtime: stat.mtime,
+          });
+          if (id === store.activeId) {
+            placeholderId = null;
+            largeView.activate(id);
+          }
+          return;
+        }
+        const state = realState(id, decoded);
+        states.set(id, state);
+        if (id !== store.activeId || placeholderId !== id) return;
+        placeholderId = null;
+        view.setState(state);
+        editorEvents.dispatchEvent(new CustomEvent("update"));
+        restoreScroll(id);
+        notifyPlainIfActive(id);
+        if (!phoneListOpen()) view.focus();
+        runPendingReveal(id);
+      },
+      (err) => {
+        if (decodingId === id) decodingId = null;
+        if (err && err.name === "UnavailableError") {
+          if (id === store.activeId && placeholderId === id) {
+            const name = record?.file ? record.file.name : id;
+            const why = UNAVAILABLE_TEXT[err.reason] ?? UNAVAILABLE_TEXT.error;
+            view.setState(createLockedState("File not available: " + name + " (" + why + ")"));
+          }
+          return;
+        }
+        console.log("[vrtti] file open failed", id, err);
+      }
+    );
+    return createLockedState("");
   }
 
   function stateFor(id) {
     // Before the cache: a state kept from before the PIN locked again must
     // not show the text (the lock event drops it too, this is the guard).
     if (store.isPinLocked(id)) {
+      largeView.deactivate();
       placeholderId = id;
       // Keep the locked placeholder quiet behind the phone note list (cold
       // start onto the list, or swipe-closing the active note); tapping the
@@ -680,13 +814,46 @@ export function mountEditor(host, store) {
       if (!phoneListOpen()) askPin(id);
       return createLockedState(PIN_TEXT);
     }
+    if (largeFiles.has(id)) {
+      placeholderId = null;
+      largeView.activate(id);
+      return null;
+    }
     const cached = states.get(id);
     if (cached) {
+      largeView.deactivate();
       placeholderId = null;
       return cached;
     }
+    const record = store.get(id);
+    // Unread plain disk file: stat first so large files stream with progress.
+    if (
+      record?.kind === "file" &&
+      record.file &&
+      typeof record.content !== "string" &&
+      !record.enc &&
+      !/\.age$/i.test(record.file.name) &&
+      typeof store.statFile === "function"
+    ) {
+      largeView.deactivate();
+      return startFileOpen(id, record);
+    }
+
     const text = store.textOf(id);
     if (typeof text === "string") {
+      if (isLargeText(text)) {
+        placeholderId = null;
+        largeFiles.openMemoryText({
+          id,
+          name: record?.title || record?.file?.name || "Large note",
+          text,
+          handle: store.handleForId?.(id) ?? null,
+          mtime: record?.file?.mtime,
+        });
+        largeView.activate(id);
+        return null;
+      }
+      largeView.deactivate();
       const state = realState(id, text);
       states.set(id, state);
       placeholderId = null;
@@ -695,6 +862,7 @@ export function mountEditor(host, store) {
 
     // A file read or a decode is running. The placeholder goes up now and the
     // real state swaps in when it lands, so the switch never blocks.
+    largeView.deactivate();
     placeholderId = id;
     decodingId = id;
     const gen = generation;
@@ -702,6 +870,20 @@ export function mountEditor(host, store) {
       (decoded) => {
         if (decodingId === id) decodingId = null;
         if (gen !== generation) return; // locked while this decode ran
+        if (isLargeText(decoded)) {
+          largeFiles.openMemoryText({
+            id,
+            name: record?.title || record?.file?.name || "Large note",
+            text: decoded,
+            handle: store.handleForId?.(id) ?? null,
+            mtime: record?.file?.mtime,
+          });
+          if (id === store.activeId && placeholderId === id) {
+            placeholderId = null;
+            largeView.activate(id);
+          }
+          return;
+        }
         const state = realState(id, decoded);
         states.set(id, state);
         // Only if the user is still looking at this document: they may have
@@ -725,7 +907,6 @@ export function mountEditor(host, store) {
         // store's "available" event, which reads again.
         if (err && err.name === "UnavailableError") {
           if (id === store.activeId && placeholderId === id) {
-            const record = store.get(id);
             const name = record?.file ? record.file.name : id;
             const why = UNAVAILABLE_TEXT[err.reason] ?? UNAVAILABLE_TEXT.error;
             view.setState(createLockedState("File not available: " + name + " (" + why + ")"));
@@ -751,7 +932,6 @@ export function mountEditor(host, store) {
     );
     // Blank while a plain file is read: "Locked." would be a false claim for
     // a doc that is not encrypted, and the read takes milliseconds.
-    const record = store.get(id);
     return record?.file && !record.enc ? createLockedState("") : createLockedState();
   }
 
@@ -779,6 +959,11 @@ export function mountEditor(host, store) {
    * @param {string} id @param {{line: number, col: number, len: number}} at
    */
   function reveal(id, at) {
+    if (largeFiles.has(id) && id === store.activeId) {
+      pendingReveal = null;
+      void largeView.jumpToLine(at.line);
+      return;
+    }
     if (id === store.activeId && placeholderId !== id) {
       pendingReveal = null;
       selectMatch({ id, ...at });
@@ -809,17 +994,24 @@ export function mountEditor(host, store) {
       // unlock prompt back after a cancel; a live document still needs focus
       // back from the sidebar row (or after Settings closed over it).
       if (placeholderId === id) reactivate(id);
-      else if (!phoneListOpen()) view.focus();
+      else if (largeView.isActive(id)) {
+        const s = largeFiles.get(id);
+        if (s?.status === "ready" && !s.readOnly && !phoneListOpen()) view.focus();
+      } else if (!phoneListOpen()) view.focus();
       return;
     }
     // Park the live state before swapping, so undo history survives the
-    // switch. Never the placeholder though: parking it would cache "Locked."
-    // as the document's text and show it even after an unlock.
-    if (previousId && previousId !== placeholderId) {
+    // switch. Never park the placeholder or a large-file window state (the
+    // large-file manager owns its session and scroll offset separately).
+    if (previousId && largeView.isActive(previousId)) {
+      largeView.deactivate();
+    } else if (previousId && previousId !== placeholderId) {
       states.set(previousId, view.state);
       scrolls.set(previousId, view.scrollSnapshot());
     }
-    view.setState(stateFor(id));
+    const nextState = stateFor(id);
+    if (!nextState) return; // Large-file view mounted directly.
+    view.setState(nextState);
     if (placeholderId !== id) {
       restoreScroll(id);
       notifyPlainIfActive(id);
@@ -836,7 +1028,13 @@ export function mountEditor(host, store) {
   // fail and open an unlock prompt the moment the user asked to lock.
   store.events.addEventListener("lock", (event) => {
     const { ids } = /** @type {CustomEvent} */ (event).detail;
-    for (const id of ids) states.delete(id);
+    for (const id of ids) {
+      states.delete(id);
+      if (largeFiles.has(id)) {
+        if (largeView.isActive(id)) largeView.deactivate();
+        largeFiles.close(id);
+      }
+    }
     // Before the early return below: a decode of some other document may be in
     // flight, and it must not cache its plaintext state now either.
     generation++;
@@ -876,6 +1074,8 @@ export function mountEditor(host, store) {
     states.delete(id);
     scrolls.delete(id);
     autoPlainIds.delete(id);
+    if (largeView.isActive(id)) largeView.deactivate();
+    if (largeFiles.has(id)) largeFiles.close(id);
     // A closed buffer's placeholder is gone with it; leaving the id here would
     // make the next "active" skip parking a state that is a real document.
     if (placeholderId === id) placeholderId = null;
@@ -945,7 +1145,17 @@ export function mountEditor(host, store) {
     for (const [id, state] of states) {
       if (id !== store.activeId) states.set(id, state.update({ effects }).state);
     }
+    largeView.onWordWrapChanged();
   }
 
-  return { view, states, reveal, setWordWrap, awaitDecode: () => decodingDone };
+  return {
+    view,
+    states,
+    reveal,
+    setWordWrap,
+    awaitDecode: () => decodingDone,
+    largeFiles,
+    largeView,
+    getLargeStatus: () => largeView.getStatusInfo(),
+  };
 }

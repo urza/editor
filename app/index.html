@@ -279,6 +279,8 @@
 <link rel="modulepreload" href="./js/editor/cursors.js">
 <link rel="modulepreload" href="./js/editor/emoji.js">
 <link rel="modulepreload" href="./js/editor/markdown.js">
+<link rel="modulepreload" href="./js/editor/largefile.js">
+<link rel="modulepreload" href="./js/editor/largeview.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lint/index.js">
 <link rel="modulepreload" href="./js/ui/menu.js">
 <link rel="modulepreload" href="./js/editor/hunspell.js">
@@ -287,6 +289,7 @@
 <link rel="modulepreload" href="./js/ui/spellpage.js">
 <link rel="modulepreload" href="./js/model/preview.js">
 <link rel="modulepreload" href="./js/ui/statustext.js">
+<link rel="modulepreload" href="./js/storage/largefile-native.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lang-javascript/index.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lang-html/index.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lang-css/index.js">
@@ -309,6 +312,7 @@
 <link rel="modulepreload" href="./vendor/crelt/index.js">
 <link rel="modulepreload" href="./vendor/@lezer/common/index.js">
 <link rel="modulepreload" href="./vendor/@codemirror/lang-markdown/index.js">
+<link rel="modulepreload" href="./js/storage/largefile-worker.js">
 <link rel="modulepreload" href="./js/ui/icons.js">
 <link rel="modulepreload" href="./vendor/@lezer/javascript/index.js">
 <link rel="modulepreload" href="./vendor/@codemirror/autocomplete/index.js">
@@ -565,6 +569,56 @@
            leaves the sidebar usable; the narrow media query in app.css switches
            it to fixed so a phone gets a full-screen panel. -->
       <div id="settings-panel" role="dialog" aria-label="Settings" tabindex="-1" hidden></div>
+      <!-- Large-file UI (js/editor/largeview.js): non-blocking loading progress
+           bar, compact phone/conflict bar, Mariana Find/Replace/Jump bar, and
+           full-file virtual scrollbar. All hidden on regular notes. -->
+      <div id="largefile-bar" hidden>
+        <span id="lf-bar-info" class="lf-bar-info"></span>
+        <span class="lf-bar-actions">
+          <button id="lf-prev-page" type="button" title="Previous section">↑</button>
+          <button id="lf-next-page" type="button" title="Next section">↓</button>
+          <button id="lf-find-btn" type="button">Find</button>
+          <button id="lf-jump-btn" type="button">Jump</button>
+          <button id="lf-edit-btn" type="button" class="lf-accent" hidden>Edit</button>
+          <button id="lf-save-btn" type="button" class="lf-accent" hidden>Save</button>
+          <button id="lf-reload-btn" type="button" hidden>Reload</button>
+        </span>
+      </div>
+      <div id="largefile-panel" role="region" aria-label="Large file find and jump" hidden>
+        <div id="lf-find-row" class="lf-panel-row">
+          <input id="lf-find-input" type="text" placeholder="Find in file" autocomplete="off" spellcheck="false">
+          <span id="lf-find-count" class="lf-find-count" aria-live="polite"></span>
+          <button id="lf-find-prev" type="button" title="Previous match (Shift+Enter)">↑</button>
+          <button id="lf-find-next" type="button" title="Next match (Enter)">↓</button>
+          <button id="lf-find-case" type="button" title="Match case" aria-pressed="false">Aa</button>
+          <button id="lf-replace-toggle" type="button" aria-expanded="false">Replace</button>
+          <button id="lf-panel-close" type="button" title="Close (Esc)">×</button>
+        </div>
+        <div id="lf-replace-row" class="lf-panel-row" hidden>
+          <input id="lf-replace-input" type="text" placeholder="Replace with" autocomplete="off" spellcheck="false">
+          <button id="lf-replace-one" type="button">Replace</button>
+          <button id="lf-replace-all" type="button">Replace all</button>
+        </div>
+        <div id="lf-jump-row" class="lf-panel-row" hidden>
+          <input id="lf-jump-input" type="text" placeholder="Line, %, or @offset" autocomplete="off" spellcheck="false">
+          <button id="lf-jump-go" type="button">Go</button>
+          <button id="lf-jump-close" type="button" title="Close (Esc)">×</button>
+        </div>
+      </div>
+      <div id="largefile-loading" role="status" aria-live="polite" hidden>
+        <div class="lf-load-card">
+          <div id="lf-load-name" class="lf-load-name"></div>
+          <div class="lf-load-track"><div id="lf-load-fill" class="lf-load-fill"></div></div>
+          <div class="lf-load-foot">
+            <span id="lf-load-meta" class="lf-load-meta"></span>
+            <button id="lf-load-cancel" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+      <div id="largefile-scrollbar" aria-hidden="true" hidden>
+        <div id="largefile-thumb"></div>
+        <div id="largefile-scroll-tip" hidden></div>
+      </div>
     </main>
   </div>
   <footer id="statusbar">

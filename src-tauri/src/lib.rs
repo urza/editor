@@ -7,6 +7,7 @@
 //! A file from outside (a drop, "Open with", a launch argument) becomes a
 //! disk root here and opens in the page (architecture.md §24).
 
+mod bigfile;
 mod debug;
 mod disk;
 mod update;
@@ -159,6 +160,7 @@ pub fn run() {
         // like the dialog plugin: the page gets no updater permission.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Mutex::new(Shell::default()))
+        .manage(bigfile::BigFiles::new())
         .invoke_handler(tauri::generate_handler![
             open_workspace,
             focus_workspace,
@@ -178,7 +180,18 @@ pub fn run() {
             disk::disk_rename,
             disk::disk_remove,
             disk::disk_reveal,
-            disk::disk_prune
+            disk::disk_prune,
+            bigfile::bigfile_open,
+            bigfile::bigfile_cancel,
+            bigfile::bigfile_window,
+            bigfile::bigfile_edit,
+            bigfile::bigfile_undo,
+            bigfile::bigfile_redo,
+            bigfile::bigfile_search,
+            bigfile::bigfile_replace_all,
+            bigfile::bigfile_save,
+            bigfile::bigfile_close,
+            bigfile::bigfile_read_range
         ])
         .menu(build_menu)
         .on_menu_event(|app, event| {
@@ -334,6 +347,9 @@ fn desktop_marker_js(platform: &str, version: &str, hostname: &str) -> String {
         // This shell has the in-app updater bridge (shell_check_update,
         // shell_install_update, and shell.updateState broadcasts).
         "updater": true,
+        // This shell has the native Rust large-file piece-table engine
+        // (bigfile_* commands and bigfile.progress events).
+        "largeFiles": true,
     });
     format!("window.vrttiDesktop = {desktop};\n{}", debug::RECORDER_JS)
 }
@@ -555,6 +571,7 @@ fn mark_not_ready<R: Runtime>(app: &AppHandle<R>, label: &str) {
 }
 
 fn forget_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    app.state::<bigfile::BigFiles>().close_window(label);
     let state = app.state::<Mutex<Shell>>();
     let mut shell = state.lock().unwrap_or_else(|err| err.into_inner());
     shell.ready.remove(label);

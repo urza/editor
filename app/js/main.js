@@ -2216,7 +2216,10 @@ async function start() {
   mountNewButton();
   mountThumb();
   sidebar = mountSidebar(store, folders, sync, workspaces);
-  const statusbar = mountStatusbar(store, sync, zoom, editor.view, keyring);
+  const statusbar = mountStatusbar(store, sync, zoom, editor.view, keyring, {
+    getLargeStatus: editor.getLargeStatus,
+    onLargeJump: () => editor.largeView.openJump(),
+  });
   const pin = mountPin({ store, notice: (text) => statusbar.notice(text) });
   // The quick buttons of a mark (editor/spellcheck.js, withQuick). Each one
   // writes the shared settings record; the "shared-settings" event then
@@ -2403,6 +2406,9 @@ async function start() {
     // Spellcheck surface for the checks (architecture.md §11): the language
     // the last pass found, and the detector itself for table-driven cases.
     spell: { detect: detectLanguage, segments },
+    // Large-file surface for live benchmarks and inspection.
+    largeFiles: editor.largeFiles,
+    largeView: editor.largeView,
   };
 }
 

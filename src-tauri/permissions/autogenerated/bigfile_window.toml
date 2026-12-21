@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bigfile-window"
+description = "Enables the bigfile_window command without any pre-configured scope."
+commands.allow = ["bigfile_window"]
+
+[[permission]]
+identifier = "deny-bigfile-window"
+description = "Denies the bigfile_window command without any pre-configured scope."
+commands.deny = ["bigfile_window"]
