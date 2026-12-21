@@ -404,6 +404,7 @@ export function createDocStore({
    * @type {{
    *   shouldStreamFile: (size: number) => boolean,
    *   startOpen?: (opts: { id: string, name: string, handle: any, size: number, mtime: number }) => void,
+   *   startOpenBlob?: (opts: { id: string, name: string, blob: Blob }) => void,
    *   has: (id: string) => boolean,
    *   isDirty: (id: string) => boolean,
    *   save: (id: string) => Promise<any>,
@@ -3303,7 +3304,24 @@ export function createDocStore({
     if (next === record.file.name) return false;
     if (!(await ensurePermission(handle, "readwrite"))) return false;
 
+    const wasEncryptedDisk = wantsEncryptedDisk(record);
+    const willBeEncryptedDisk = /\.age$/i.test(next);
+    const spaceDir =
+      record.file.spaceManaged && record.files?.length && wasEncryptedDisk !== willBeEncryptedDisk
+        ? await spaceDirHandle(spaceOf(record))
+        : null;
+    if (spaceDir && record.files?.length) {
+      await sealSpaceAttachmentsToIdb(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
+        encrypted: wasEncryptedDisk,
+        onServer: Boolean(record.sync && record.sync.rev > 0),
+      }).catch(() => {});
+    }
     await moveFile(record, handle, next);
+    if (spaceDir && record.files?.length && wasEncryptedDisk !== wantsEncryptedDisk(record)) {
+      await syncSpaceAttachmentsDir(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
+        encrypted: wantsEncryptedDisk(record),
+      }).catch((err) => console.log("[vrtti] rename: converting space attachments failed:", id, err));
+    }
     if (record.file) delete record.file.needsFirstLineRename;
     line1Exited.delete(id);
     await persist({ ...record });
@@ -3714,7 +3732,7 @@ export function createDocStore({
       // `<stem>/` to encrypted blobs, because uploaded files were dropped from IDB.
       if (spaceDir && record.files?.length) {
         await sealSpaceAttachmentsToIdb(spaceDir, stemOfSpaceFile(previous), record.files, {
-          encrypted: false,
+          encrypted: wantsEncryptedDisk(record),
           onServer: Boolean(record.sync && record.sync.rev > 0),
         });
       }
@@ -3739,7 +3757,7 @@ export function createDocStore({
     record.content = content;
     if (spaceDir && record.file?.spaceManaged && record.files?.length) {
       await syncSpaceAttachmentsDir(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
-        encrypted: true,
+        encrypted: wantsEncryptedDisk(record),
       }).catch((err) => console.log("[vrtti] encrypt: converting space attachments failed:", id, err));
     }
     if (record.sync) {
@@ -3819,7 +3837,7 @@ export function createDocStore({
       // `<stem>/` as plain files so uploaded blobs already dropped from IDB survive.
       if (spaceDir && record.files?.length) {
         await sealSpaceAttachmentsToIdb(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
-          encrypted: true,
+          encrypted: wantsEncryptedDisk(record),
           onServer: Boolean(record.sync && record.sync.rev > 0),
         });
       }
@@ -3837,8 +3855,10 @@ export function createDocStore({
     record.content = text;
     plain.delete(id);
     if (spaceDir && record.file?.spaceManaged && record.files?.length) {
+      // Match `<stem>/` mode to the resulting filename so a failed rename off
+      // `.age` stays aligned with getSpaceAttachmentHandle() and readPlainAttachmentBytes().
       await syncSpaceAttachmentsDir(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
-        encrypted: false,
+        encrypted: wantsEncryptedDisk(record),
       }).catch((err) => console.log("[vrtti] decrypt: converting space attachments failed:", id, err));
     }
     if (record.sync) {
@@ -4019,6 +4039,36 @@ export function createDocStore({
     activate(record.id);
     emit("change");
     return record;
+  }
+
+  /**
+   * Open a browser-dropped plain-text `File` without a FileSystemFileHandle
+   * (for example in Firefox or Safari). Above the large-file threshold, streams
+   * the `File` straight into the Web Worker instead of blocking on `file.text()`.
+   * @param {File} file
+   */
+  async function createFromBlob(file) {
+    if (largeHooks?.shouldStreamFile?.(file.size) && largeHooks?.startOpenBlob) {
+      const record = newBufferRecord();
+      record.title = file.name;
+      record.lang = detectFromName(file.name);
+      record.langSource = "auto";
+      record.content = "";
+      buffers.set(record.id, record);
+      await persist({ ...record });
+      await workspaces.addTab(record.id);
+      largeHooks.startOpenBlob({ id: record.id, name: file.name, blob: file });
+      activate(record.id);
+      emit("change");
+      return record;
+    }
+    const text = await file.text();
+    return createFrom({
+      content: text,
+      title: file.name,
+      lang: detectFromName(file.name),
+      langSource: "auto",
+    });
   }
 
   /** @param {BufferRecord} record @returns {string} */
@@ -7655,6 +7705,7 @@ export function createDocStore({
     fullPath,
     revealFile,
     createFromFile,
+    createFromBlob,
     saveAs,
     saveNow,
     flushAll,

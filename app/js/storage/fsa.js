@@ -233,6 +233,23 @@ export async function readFileBytes(handle) {
 }
 
 /**
+ * Read at most `maxBytes` from the start of a file without pulling the whole
+ * file into memory or over IPC (used to sniff unknown extensions before
+ * deciding whether to attach or stream via large-files).
+ * @param {FileHandle} handle
+ * @param {number} [maxBytes]
+ * @returns {Promise<Uint8Array>}
+ */
+export async function readFilePrefix(handle, maxBytes = 4096) {
+  if (isNativeHandle(handle) && typeof handle.readPrefix === "function") {
+    return handle.readPrefix(maxBytes);
+  }
+  await refuseSilent(handle);
+  const file = await handle.getFile();
+  return new Uint8Array(await file.slice(0, maxBytes).arrayBuffer());
+}
+
+/**
  * @param {FileHandle} handle @param {string} content
  * @param {{expectedMtime?: number}} [opts]
  * @returns {Promise<{mtime?: number} | undefined>}

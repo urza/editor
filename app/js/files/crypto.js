@@ -288,13 +288,14 @@ const TEXT_DROP_EXTS = new Set([
 ]);
 
 /**
- * Decide whether a dropped file should attach to the open note (media/binary)
- * or open as a text note (plain text, code, or `.age`).
+ * Classify a dropped file by filename and MIME type alone: returns `true`
+ * (attach), `false` (open as a note), or `null` when the extension and type
+ * are unknown so the caller should sniff up to 4096 bytes.
  * @param {string} name
  * @param {string} [type]
- * @param {Uint8Array} [sample]
+ * @returns {boolean | null}
  */
-export function shouldAttachOnDrop(name, type = "", sample) {
+export function classifyDropByName(name, type = "") {
   const dot = (name || "").lastIndexOf(".");
   const ext = dot >= 0 ? name.slice(dot).toLowerCase() : "";
   if (ext === ".age") return false;
@@ -302,11 +303,32 @@ export function shouldAttachOnDrop(name, type = "", sample) {
   if (ext && TEXT_DROP_EXTS.has(ext)) return false;
   const guessed = mimeFromName(name);
   if (/^(image|video|audio)\//.test(guessed) && guessed !== "image/svg+xml") return true;
-  if (guessed === "application/pdf" || guessed === "application/zip" || guessed.startsWith("application/vnd.")) {
+  if (
+    guessed === "application/pdf" ||
+    guessed === "application/zip" ||
+    guessed === "application/gzip" ||
+    guessed === "application/x-tar" ||
+    guessed === "application/x-7z-compressed" ||
+    guessed === "application/msword" ||
+    guessed.startsWith("application/vnd.")
+  ) {
     return true;
   }
   if (type.startsWith("text/")) return false;
-  // Sniff sample bytes for NUL or high control-byte density when extension is unknown.
+  return null;
+}
+
+/**
+ * Decide whether a dropped file should attach to the open note (media/binary)
+ * or open as a text note (plain text, code, or `.age`).
+ * @param {string} name
+ * @param {string} [type]
+ * @param {Uint8Array} [sample]
+ */
+export function shouldAttachOnDrop(name, type = "", sample) {
+  const known = classifyDropByName(name, type);
+  if (known !== null) return known;
+  // Sniff sample bytes for NUL when extension is unknown.
   if (sample && sample.length > 0) {
     const len = Math.min(sample.length, 4096);
     for (let i = 0; i < len; i++) {
@@ -314,7 +336,8 @@ export function shouldAttachOnDrop(name, type = "", sample) {
     }
     return false;
   }
-  return Boolean(ext);
+  const dot = (name || "").lastIndexOf(".");
+  return dot >= 0;
 }
 
 /**

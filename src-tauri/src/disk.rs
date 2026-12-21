@@ -1073,21 +1073,33 @@ pub async fn disk_read<R: Runtime>(
     .await
 }
 
-/// Read a file as bytes, for the `.age` ciphertext the page decrypts itself.
-/// `tauri::ipc::Response` sends the raw body, so the bytes cross once instead
-/// of as a base64 JSON string.
+/// Read a file as bytes, for `.age` ciphertext, attachments, or a bounded
+/// prefix sniff (`max_bytes`). `tauri::ipc::Response` sends the raw body,
+/// so the bytes cross once instead of as a base64 JSON string.
 #[tauri::command]
 pub async fn disk_read_bytes<R: Runtime>(
     window: WebviewWindow<R>,
     app: AppHandle<R>,
     root: String,
     path: String,
+    max_bytes: Option<usize>,
 ) -> Result<tauri::ipc::Response, DiskError> {
     guard(&window)?;
     let bytes = blocking(move || {
         let root = app.state::<Disk>().root(&root)?;
         let target = resolve(&root, &path, true)?;
-        fs::read(&target).map_err(|err| DiskError::io(err, &target))
+        match max_bytes {
+            Some(limit) => {
+                use std::io::Read;
+                let file = fs::File::open(&target).map_err(|err| DiskError::io(err, &target))?;
+                let mut buf = Vec::with_capacity(limit.min(64 * 1024));
+                file.take(limit as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| DiskError::io(err, &target))?;
+                Ok(buf)
+            }
+            None => fs::read(&target).map_err(|err| DiskError::io(err, &target)),
+        }
     })
     .await?;
     Ok(tauri::ipc::Response::new(bytes))

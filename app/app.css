@@ -1547,20 +1547,21 @@ body.shift-held #open-list .buffer-row:hover .buffer-close {
 
 #editor-host .cm-editor { height: 100%; flex: 1; min-height: 0; }
 /* When a note has attachments or an active recording, #editor-pane becomes the
-   single vertical scroller so #note-media scrolls off the top with line 1. */
-#editor-host.has-media #editor-pane {
+   single vertical scroller so #note-media scrolls off the top with line 1.
+   Scoped out of .large-active so windowed large-file scrolling stays on .cm-scroller. */
+#editor-host.has-media:not(.large-active) #editor-pane {
   overflow-y: auto;
   overflow-x: hidden;
 }
-#editor-host.has-media .cm-editor {
+#editor-host.has-media:not(.large-active) .cm-editor {
   height: auto;
   flex: 1 0 auto;
 }
-#editor-host.has-media .cm-scroller {
+#editor-host.has-media:not(.large-active) .cm-scroller {
   overflow-y: visible;
   overflow-x: auto;
 }
-#editor-host.has-media .cm-panels-bottom {
+#editor-host.has-media:not(.large-active) .cm-panels-bottom {
   position: sticky;
   bottom: 0;
   z-index: 4;
@@ -2116,6 +2117,13 @@ body.shift-held #open-list .buffer-row:hover .buffer-close {
 #editor-host.large-active {
   display: flex;
   flex-direction: column;
+}
+/* Override #editor-pane's height: 100% so it fills only the space below
+   #largefile-bar and #largefile-panel without overflowing #editor-host. */
+#editor-host.large-active #editor-pane {
+  flex: 1;
+  height: auto;
+  min-height: 0;
 }
 #editor-host.large-active .cm-editor {
   flex: 1;
@@ -3648,8 +3656,8 @@ html.phone #editor-host { padding-left: 0; }
    here outranks it. When #note-media is visible above line 1, move the top
    clearance to #note-media instead of doubling it between gallery and text. */
 html.phone #editor-host .cm-content { padding-top: var(--top-clear); }
-html.phone #editor-host.has-media #note-media { padding-top: var(--top-clear); }
-html.phone #editor-host.has-media .cm-content { padding-top: 0; }
+html.phone #editor-host.has-media:not(.large-active) #note-media { padding-top: var(--top-clear); }
+html.phone #editor-host.has-media:not(.large-active) .cm-content { padding-top: 0; }
 
 /* Phone voice recording bar docks in the bottom thumb zone. */
 html.phone .voice-recorder-bar {

@@ -499,6 +499,7 @@ export function mountEditor(host, store) {
   store.setLargeFileHooks?.({
     shouldStreamFile: (size) => isLargeDiskSize(size),
     startOpen: (opts) => largeFiles.openDiskFile(opts),
+    startOpenBlob: (opts) => largeFiles.openBlob(opts),
     has: (id) => largeFiles.has(id),
     isDirty: (id) => Boolean(largeFiles.get(id)?.dirty),
     save: (id) => largeView.saveSession(id),

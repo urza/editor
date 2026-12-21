@@ -13,6 +13,7 @@ import { isRecorderSupported, MAX_VOICE_MS, MIN_VOICE_MS, startRecording } from 
 import { phoneMode } from "./shell.js";
 import { canOpenDefault, canReveal, hasDisk } from "../model/capabilities.js";
 import {
+  classifyDropByName,
   extLabel,
   formatBytes,
   formatDuration,
@@ -69,11 +70,12 @@ function splitGalleryRows(count) {
  *
  * @param {{
  *   store: ReturnType<import("../model/docs.js").createDocStore>,
+ *   folders?: ReturnType<import("../model/folders.js").createFolderStore>,
  *   sync?: ReturnType<import("../sync/client.js").createSyncClient>,
  *   notice: (text: string, opts?: any) => void,
  * }} deps
  */
-export function mountNoteMedia({ store, sync, notice }) {
+export function mountNoteMedia({ store, folders, sync, notice }) {
   const host = /** @type {HTMLElement} */ (document.getElementById("editor-host"));
   const pane = /** @type {HTMLElement} */ (document.getElementById("editor-pane"));
   const container = /** @type {HTMLElement} */ (document.getElementById("note-media"));
@@ -633,7 +635,9 @@ export function mountNoteMedia({ store, sync, notice }) {
 
   /** Update a tile thumbnail or downloaded state in place when a blob lands. @param {string | undefined} blobId */
   function updateBlobInPlace(blobId) {
-    if (!blobId) {
+    // Also re-render when `blobId === store.activeId`: loadLocalArchiveAttachments
+    // emits `{ id: bufferId }` after scanning a local archive sibling folder.
+    if (!blobId || blobId === store.activeId) {
       scheduleRender();
       return;
     }
@@ -1070,20 +1074,54 @@ export function mountNoteMedia({ store, sync, notice }) {
   });
   host.addEventListener("drop", async (event) => {
     const dt = event.dataTransfer;
-    if (!dt || !dt.files || dt.files.length === 0) return;
+    if (!dt) return;
+    // Capture DataTransferItems and FileSystemHandle promises synchronously
+    // before the first await, because browsers clear dt.items after the event turn.
+    /** @type {{ file: File | null, handlePromise: Promise<any> | null }[]} */
+    const entries = [];
+    if (dt.items && dt.items.length > 0) {
+      for (const item of dt.items) {
+        if (item.kind !== "file") continue;
+        const file = item.getAsFile();
+        const handlePromise =
+          typeof item.getAsFileSystemHandle === "function"
+            ? item.getAsFileSystemHandle().catch(() => null)
+            : null;
+        if (file || handlePromise) entries.push({ file, handlePromise });
+      }
+    } else if (dt.files && dt.files.length > 0) {
+      for (const file of dt.files) {
+        entries.push({ file, handlePromise: null });
+      }
+    }
+    if (entries.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
-    const dropped = [...dt.files];
+
     /** @type {File[]} */
     const toAttach = [];
-    for (const file of dropped) {
-      const sample = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
-      if (shouldAttachOnDrop(file.name, file.type, sample)) {
+    for (const entry of entries) {
+      const handle = entry.handlePromise ? await entry.handlePromise : null;
+      if (handle?.kind === "directory") {
+        if (folders) await folders.addFolder(handle);
+        continue;
+      }
+      const file =
+        entry.file ?? (handle?.kind === "file" ? await handle.getFile().catch(() => null) : null);
+      if (!file) continue;
+      let attach = classifyDropByName(file.name, file.type);
+      if (attach === null) {
+        const sample = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+        attach = shouldAttachOnDrop(file.name, file.type, sample);
+      }
+      if (attach) {
         toAttach.push(file);
+      } else if (handle?.kind === "file") {
+        // Real FileSystemFileHandle: links to disk and streams via large-files above threshold.
+        await store.createFromFile(handle);
       } else {
-        // Plain text/code dropped in browser: open as a new note with its text.
-        const text = await file.text();
-        await store.createFrom({ content: text, title: file.name });
+        // No FSA handle (for example Firefox/Safari): stream via large-files above threshold.
+        await store.createFromBlob(file);
       }
     }
     if (toAttach.length > 0) {

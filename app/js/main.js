@@ -27,6 +27,7 @@ import {
   openDirectoryPicker,
   openFilePicker,
   readFileBytes,
+  readFilePrefix,
   sameEntry,
 } from "./storage/fsa.js";
 import { handleFromRoot, isNativeHandle, pruneRoots } from "./storage/native.js";
@@ -98,7 +99,7 @@ import { showModelPrompt } from "./ui/modelprompt.js";
 import { mountPin } from "./ui/pin.js";
 import { mountNoteMedia } from "./ui/media.js";
 import { mountAttachSheet } from "./ui/attachsheet.js";
-import { mimeFromName, shouldAttachOnDrop } from "./files/crypto.js";
+import { classifyDropByName, mimeFromName, shouldAttachOnDrop } from "./files/crypto.js";
 import { fileNames, writeFiles } from "./model/backup.js";
 
 /** Wrong passphrases the unlock prompt tolerates before it gives up. */
@@ -2143,15 +2144,15 @@ async function start() {
         try {
           if (handle.kind === "directory") return await folders.addFolder(handle);
           const guessed = mimeFromName(handle.name);
-          let attach = shouldAttachOnDrop(handle.name, guessed);
-          /** @type {Uint8Array | null} */
-          let bytes = null;
-          if (!attach && guessed === "application/octet-stream") {
-            ({ bytes } = await readFileBytes(handle));
-            attach = shouldAttachOnDrop(handle.name, "", bytes.subarray(0, 4096));
+          let attach = classifyDropByName(handle.name, guessed);
+          if (attach === null) {
+            // Sniff at most 4 KiB so huge unknown-extension or extensionless
+            // files route to large-files without pulling megabytes over IPC.
+            const sample = await readFilePrefix(handle, 4096);
+            attach = shouldAttachOnDrop(handle.name, "", sample);
           }
           if (attach && media) {
-            if (!bytes) ({ bytes } = await readFileBytes(handle));
+            const { bytes } = await readFileBytes(handle);
             const file = new File([bytes], handle.name, { type: guessed });
             await media.attachFiles([file]);
             return;
@@ -2253,7 +2254,7 @@ async function start() {
     onLargeJump: () => editor.largeView.openJump(),
   });
   const pin = mountPin({ store, notice: (text) => statusbar.notice(text) });
-  media = mountNoteMedia({ store, sync, notice: statusbar.notice });
+  media = mountNoteMedia({ store, folders, sync, notice: statusbar.notice });
   const attachSheet = mountAttachSheet(media);
 
   register({

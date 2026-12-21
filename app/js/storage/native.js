@@ -273,6 +273,22 @@ class NativeFileHandle extends NativeHandle {
   }
 
   /**
+   * Read at most `maxBytes` from the start of the file without pulling the
+   * entire file over IPC (used to sniff unknown extensions before large-files).
+   * @param {number} maxBytes
+   * @returns {Promise<Uint8Array>}
+   */
+  async readPrefix(maxBytes) {
+    const raw = await call("disk_read_bytes", {
+      root: this.root,
+      path: this.path,
+      maxBytes,
+    });
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
+    return bytes.length > maxBytes ? bytes.subarray(0, maxBytes) : bytes;
+  }
+
+  /**
    * Single-IPC atomic write for the native shell: passes `expectedMtime` so
    * Rust checks external modifications before rename and returns the new
    * `mtime` in one round trip instead of `disk_stat` -> `disk_write` -> `disk_stat`.
