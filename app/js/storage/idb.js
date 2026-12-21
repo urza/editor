@@ -797,19 +797,24 @@ export async function putFileBlob(record) {
  */
 export async function updateFileBlobMeta(id, patch) {
   const db = await openDb();
-  const tx = db.transaction(FILES, "readwrite");
-  const store = tx.objectStore(FILES);
-  const existing = await request(store.get(id));
-  if (existing) {
-    if (patch.onServer !== undefined) existing.onServer = patch.onServer;
-    if (patch.tusUrl === null) delete existing.tusUrl;
-    else if (patch.tusUrl !== undefined) existing.tusUrl = patch.tusUrl;
-    store.put(existing);
-  }
   return new Promise((resolve, reject) => {
+    const tx = db.transaction(FILES, "readwrite");
+    // Attach completion listeners before queuing requests so the transaction
+    // can never commit before handlers are registered (even when `id` is absent).
     tx.oncomplete = () => resolve(undefined);
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
+    const store = tx.objectStore(FILES);
+    const req = store.get(id);
+    req.onsuccess = () => {
+      const existing = req.result;
+      if (!existing) return;
+      if (patch.onServer !== undefined) existing.onServer = patch.onServer;
+      if (patch.tusUrl === null) delete existing.tusUrl;
+      else if (patch.tusUrl !== undefined) existing.tusUrl = patch.tusUrl;
+      store.put(existing);
+    };
+    req.onerror = () => reject(req.error);
   });
 }
 

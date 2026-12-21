@@ -25,6 +25,23 @@ const audio = new Audio();
 /** @type {{ key: string, view: any, seek: number } | null} */
 let current = null;
 let frame = 0;
+/** Disconnector per mounted voice pill so gallery rebuilds never leak ResizeObservers. @type {WeakMap<HTMLElement, () => void>} */
+const pillCleanups = new WeakMap();
+
+/**
+ * Disconnect ResizeObservers for every voice pill inside `root` before tearing
+ * down or replacing its children.
+ * @param {ParentNode} root
+ */
+export function destroyVoicePlayers(root) {
+  for (const el of root.querySelectorAll(".voice-pill")) {
+    const cleanup = pillCleanups.get(/** @type {HTMLElement} */ (el));
+    if (cleanup) {
+      cleanup();
+      pillCleanups.delete(/** @type {HTMLElement} */ (el));
+    }
+  }
+}
 
 /**
  * Draw 48 rounded vertical waveform bars onto a canvas.
@@ -281,11 +298,13 @@ export function createVoicePlayer({ entry, record, onMenu }) {
   const ro = new ResizeObserver(() => {
     if (!node.isConnected) {
       ro.disconnect();
+      pillCleanups.delete(node);
       return;
     }
     draw(view);
   });
   ro.observe(bars);
+  pillCleanups.set(node, () => ro.disconnect());
   requestAnimationFrame(() => draw(view));
 
   return node;

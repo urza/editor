@@ -2195,6 +2195,9 @@ export function createDocStore({
         await deleteHandle(oldFile.handleId);
         post("file-handle", { kind: "delete", id: oldFile.handleId });
         delete record.file;
+        if (record.files?.length) {
+          for (const entry of record.files) delete entry.diskName;
+        }
       }
       record.kind = "scratch";
       record.content = ciphertext ?? "";
@@ -3696,6 +3699,8 @@ export function createDocStore({
     const content = await encodeFor(probe, text);
 
     const handle = handleFor(record);
+    const spaceDir =
+      record.file?.spaceManaged && record.files?.length ? await spaceDirHandle(spaceOf(record)) : null;
     if (record.file && handle) {
       // The record already holds the latest text (updateContent), so a
       // pending debounce has nothing to add and would only race the writes.
@@ -3705,6 +3710,14 @@ export function createDocStore({
         throw new Error("encrypt: permission not granted");
       }
       const previous = record.file.name;
+      // Seal plain `<stem>/` attachments back into IndexedDB before converting
+      // `<stem>/` to encrypted blobs, because uploaded files were dropped from IDB.
+      if (spaceDir && record.files?.length) {
+        await sealSpaceAttachmentsToIdb(spaceDir, stemOfSpaceFile(previous), record.files, {
+          encrypted: false,
+          onServer: Boolean(record.sync && record.sync.rev > 0),
+        });
+      }
       const targetName = /\.age$/i.test(previous) ? previous : encryptedName(previous);
       if (targetName !== previous) await moveFile(record, handle, targetName);
       try {
@@ -3724,6 +3737,11 @@ export function createDocStore({
     // Immediately, not through persistSoon: the plaintext must not sit in
     // IndexedDB for another 300 ms once the user asked for this.
     record.content = content;
+    if (spaceDir && record.file?.spaceManaged && record.files?.length) {
+      await syncSpaceAttachmentsDir(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
+        encrypted: true,
+      }).catch((err) => console.log("[vrtti] encrypt: converting space attachments failed:", id, err));
+    }
     if (record.sync) {
       if (record.file) {
         // Synced disk file: the server already stores only age ciphertext, so
@@ -3789,11 +3807,21 @@ export function createDocStore({
     const prevSpaceSeq = wireSpaceSeq(record);
 
     const handle = handleFor(record);
+    const spaceDir =
+      record.file?.spaceManaged && record.files?.length ? await spaceDirHandle(spaceOf(record)) : null;
     if (record.file && handle) {
       dropTimers(id);
       await refuseIfChanged(record, handle, read, "decrypt");
       if (!(await ensurePermission(handle, "readwrite"))) {
         throw new Error("decrypt: permission not granted");
+      }
+      // Seal encrypted `<stem>/` blobs back into IndexedDB before rewriting
+      // `<stem>/` as plain files so uploaded blobs already dropped from IDB survive.
+      if (spaceDir && record.files?.length) {
+        await sealSpaceAttachmentsToIdb(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
+          encrypted: true,
+          onServer: Boolean(record.sync && record.sync.rev > 0),
+        });
       }
       await writeFile(handle, text);
       record.file.mtime = await lastModified(handle);
@@ -3808,6 +3836,11 @@ export function createDocStore({
     delete record.enc;
     record.content = text;
     plain.delete(id);
+    if (spaceDir && record.file?.spaceManaged && record.files?.length) {
+      await syncSpaceAttachmentsDir(spaceDir, stemOfSpaceFile(record.file.name), record.files, {
+        encrypted: false,
+      }).catch((err) => console.log("[vrtti] decrypt: converting space attachments failed:", id, err));
+    }
     if (record.sync) {
       // Local disk-form change only: wire revisions stay encrypted on the
       // server, so do not mark dirty; keep `firstLine` and copy `spaceSeq`.
@@ -4072,6 +4105,7 @@ export function createDocStore({
 
     const oldFile = record.file;
     const oldHandle = handleFor(record);
+    const oldWasEnc = Boolean(record.enc);
 
     const written = await writeFile(handle, diskContent);
     const mtime = typeof written?.mtime === "number" ? written.mtime : await lastModified(handle);
@@ -4106,6 +4140,20 @@ export function createDocStore({
     let moved = false;
     if (oldFile && oldHandle && !(await sameEntry(oldHandle, handle))) {
       moved = true;
+      // When moving a space-managed note out of its space folder, seal `<stem>/`
+      // back into IndexedDB before deleting the old file and `<stem>/`.
+      if (oldFile.spaceManaged && record.files?.length) {
+        const oldDir = await spaceDirHandle(spaceOf(record));
+        const oldStem = stemOfSpaceFile(oldFile.name);
+        if (oldDir && oldStem) {
+          await sealSpaceAttachmentsToIdb(oldDir, oldStem, record.files, {
+            encrypted: oldWasEnc,
+            onServer: Boolean(record.sync && record.sync.rev > 0),
+          }).catch((err) => console.log("[vrtti] saveAs: sealing space attachments failed:", id, err));
+          await removeEntry(oldDir, oldStem, { recursive: true, ignoreMissing: true }).catch(() => {});
+        }
+        for (const entry of record.files) delete entry.diskName;
+      }
       if (canRemoveFile(oldHandle)) {
         await removeFile(oldHandle).catch((err) => {
           if (err?.name !== "NotFoundError") {
@@ -4560,6 +4608,8 @@ export function createDocStore({
     const open = workspaces.openSet();
     const leader = isSyncLeader();
     let changed = false;
+    /** @type {BufferRecord[]} */
+    const unsealedWithFiles = [];
     for (const record of [...buffers.values()]) {
       if (!keyring.isUnlocked) break;
       const id = record.id;
@@ -4654,7 +4704,13 @@ export function createDocStore({
       } else {
         await persist({ ...record });
       }
+      if (record.files?.length && !record.trashedAt && !record.sync?.tombstone) {
+        unsealedWithFiles.push(record);
+      }
       changed = true;
+    }
+    if (unsealedWithFiles.length > 0) {
+      void schedulePulledDownloads(unsealedWithFiles);
     }
     if (changed) emit("change");
   }
@@ -6460,6 +6516,21 @@ export function createDocStore({
       );
 
       const oldHandleId = record.file.handleId;
+      // Preserve any sibling `<stem>/` attachments in IndexedDB before moving
+      // this externally deleted space note into 30-day Trash and cleaning `<stem>/`.
+      if (record.files?.length) {
+        const oldStem = stemOfSpaceFile(record.file.name);
+        if (oldStem) {
+          await sealSpaceAttachmentsToIdb(dir, oldStem, record.files, {
+            encrypted: wantsEncryptedDisk(record),
+            onServer: Boolean(record.sync && record.sync.rev > 0),
+          }).catch((err) =>
+            console.log("[vrtti] external delete: sealing space attachments failed:", id, err)
+          );
+          await removeEntry(dir, oldStem, { recursive: true, ignoreMissing: true }).catch(() => {});
+        }
+        for (const entry of record.files) delete entry.diskName;
+      }
       /** @type {NonNullable<BufferRecord["trashedFile"]>} */
       const trashedFile = {
         kind: "space",
@@ -6792,6 +6863,22 @@ export function createDocStore({
     materialize(id);
     const raw = await body(id);
     const { handleId, name, spaceManaged } = record.file;
+    const wasEnc = Boolean(record.enc);
+
+    // Seal `<stem>/` attachments back into IndexedDB before dropping the space
+    // folder link so the unlinked in-app note stays readable offline. Leave
+    // `<stem>/` beside the untouched `.md` file on disk ("file stays on disk").
+    if (spaceManaged && record.files?.length && record.sync) {
+      const oldDir = await spaceDirHandle(spaceOf(record));
+      const oldStem = stemOfSpaceFile(name);
+      if (oldDir && oldStem) {
+        await sealSpaceAttachmentsToIdb(oldDir, oldStem, record.files, {
+          encrypted: wasEnc,
+          onServer: Boolean(record.sync.rev > 0),
+        }).catch((err) => console.log("[vrtti] unlink: sealing space attachments failed:", id, err));
+      }
+      for (const entry of record.files) delete entry.diskName;
+    }
 
     // Notes stored in the app always remain encrypted at rest in IndexedDB:
     // encrypt a plain synced file before dropping its file link.

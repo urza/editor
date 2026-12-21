@@ -206,7 +206,8 @@ public sealed class FileStore
                     """
                     SELECT id FROM files
                     WHERE (unused_since IS NOT NULL AND unused_since < $unusedCutoff)
-                       OR (created_at < $orphanCutoff
+                       OR (unused_since IS NULL
+                           AND created_at < $orphanCutoff
                            AND NOT EXISTS (SELECT 1 FROM doc_files WHERE file_id = files.id))
                     """,
                     ("$unusedCutoff", unusedCutoff),
@@ -224,13 +225,15 @@ public sealed class FileStore
                 {
                     // Delete the DB row with the unreferenced guard first so a concurrent Restore
                     // from Trash that re-adds doc_files can never lose its disk file.
+                    // Keep `unused_since IS NULL` on the 24h orphan branch so blobs moved to
+                    // 30-day Trash (unused_since set) are never reaped as 24h orphans.
                     using var del = Db.Command(
                         conn,
                         """
                         DELETE FROM files
                         WHERE id = $id
                           AND ((unused_since IS NOT NULL AND unused_since < $unusedCutoff)
-                               OR created_at < $orphanCutoff)
+                               OR (unused_since IS NULL AND created_at < $orphanCutoff))
                           AND NOT EXISTS (SELECT 1 FROM doc_files WHERE file_id = $id)
                         """,
                         ("$id", id),

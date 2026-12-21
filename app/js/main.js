@@ -2147,11 +2147,11 @@ async function start() {
           /** @type {Uint8Array | null} */
           let bytes = null;
           if (!attach && guessed === "application/octet-stream") {
-            bytes = await readFileBytes(handle);
+            ({ bytes } = await readFileBytes(handle));
             attach = shouldAttachOnDrop(handle.name, "", bytes.subarray(0, 4096));
           }
           if (attach && media) {
-            if (!bytes) bytes = await readFileBytes(handle);
+            if (!bytes) ({ bytes } = await readFileBytes(handle));
             const file = new File([bytes], handle.name, { type: guessed });
             await media.attachFiles([file]);
             return;

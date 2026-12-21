@@ -76,7 +76,8 @@ export async function encryptBytes(plainBytes, existingKeyB64) {
  */
 export async function decryptBytes(cipherBuf, keyB64) {
   const packed = cipherBuf instanceof Uint8Array ? cipherBuf : new Uint8Array(cipherBuf);
-  if (packed.byteLength <= IV_BYTES + 16) {
+  // 12-byte IV + 16-byte GCM auth tag is the minimum size (for a 0-byte payload).
+  if (packed.byteLength < IV_BYTES + 16) {
     throw new Error("encrypted blob is truncated");
   }
   const iv = packed.subarray(0, IV_BYTES);

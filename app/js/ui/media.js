@@ -8,7 +8,7 @@
 
 import { openMenu } from "./menu.js";
 import { canCopyImage, closeGallery, copyPictureToClipboard, openGallery } from "./gallery.js";
-import { createVoicePlayer, drawBars, stopVoicePlayback } from "./voice.js";
+import { createVoicePlayer, destroyVoicePlayers, drawBars, stopVoicePlayback } from "./voice.js";
 import { isRecorderSupported, MAX_VOICE_MS, MIN_VOICE_MS, startRecording } from "./recorder.js";
 import { phoneMode } from "./shell.js";
 import { canOpenDefault, canReveal, hasDisk } from "../model/capabilities.js";
@@ -50,6 +50,20 @@ const LONG_PRESS_MS = 480;
 const UNDO_TOAST_MS = 6000;
 
 /**
+ * Partition `count` visual tiles into rows of 2 and 3 columns so every row fills
+ * the full gallery width without empty bottom cells (for example 5 -> [3, 2],
+ * 7 -> [3, 2, 2], 8 -> [3, 3, 2], 10 -> [3, 3, 2, 2], 11 -> [3, 3, 3, 2]).
+ * @param {number} count
+ * @returns {number[]}
+ */
+function splitGalleryRows(count) {
+  if (count <= 1) return [count];
+  if (count % 3 === 0) return new Array(count / 3).fill(3);
+  if (count % 3 === 2) return [...new Array((count - 2) / 3).fill(3), 2];
+  return [...new Array((count - 4) / 3).fill(3), 2, 2];
+}
+
+/**
  * Mount `#note-media` inside `#editor-pane`, wire capture-phase media paste and
  * browser drag-and-drop, and return actions used by commands, menus, and phone sheet.
  *
@@ -70,7 +84,24 @@ export function mountNoteMedia({ store, sync, notice }) {
   let recording = null;
   /** File ids currently playing inline <video> so re-renders preserve playback. @type {Set<string>} */
   const playingVideos = new Set();
+  /** Live <video> DOM nodes keyed by file id so structural rebuilds never reset currentTime. @type {Map<string, HTMLVideoElement>} */
+  const activeVideoEls = new Map();
   let renderQueued = false;
+  let lastRenderSig = "";
+
+  function clearActiveVideos() {
+    for (const video of activeVideoEls.values()) {
+      try {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      } catch {
+        // Ignore teardown errors on detached media elements.
+      }
+    }
+    activeVideoEls.clear();
+    playingVideos.clear();
+  }
 
   /** @param {string | null} id */
   function activeAttachments(id) {
@@ -147,6 +178,15 @@ export function mountNoteMedia({ store, sync, notice }) {
     if (entry.localOnly) return;
     stopVoicePlayback(entry.id);
     playingVideos.delete(entry.id);
+    const liveVid = activeVideoEls.get(entry.id);
+    if (liveVid) {
+      try {
+        liveVid.pause();
+      } catch {
+        // Ignore pause error.
+      }
+      activeVideoEls.delete(entry.id);
+    }
     // Keep both blobs protected during the Undo window so startup/trash cleanup never reaps them.
     protectBlob(entry.id);
     if (entry.thumb) protectBlob(entry.thumb);
@@ -341,22 +381,28 @@ export function mountNoteMedia({ store, sync, notice }) {
 
     const thumbUrl = getThumbUrlSync(entry);
     if (isVideo(entry) && playingVideos.has(entry.id)) {
-      const video = document.createElement("video");
-      video.className = "media-video-player";
-      video.controls = true;
-      video.playsInline = true;
-      if (thumbUrl) video.poster = thumbUrl;
+      let video = activeVideoEls.get(entry.id);
+      if (!video) {
+        video = document.createElement("video");
+        video.className = "media-video-player";
+        video.controls = true;
+        video.playsInline = true;
+        if (thumbUrl) video.poster = thumbUrl;
+        activeVideoEls.set(entry.id, video);
+        void ensureFullUrl(record, entry, { download: true })
+          .then((url) => {
+            if (activeVideoEls.get(entry.id) !== video) return;
+            video.src = url;
+            video.play().catch(() => {});
+          })
+          .catch(() => {
+            playingVideos.delete(entry.id);
+            activeVideoEls.delete(entry.id);
+            notice("Could not load video");
+            scheduleRender();
+          });
+      }
       tile.append(video);
-      void ensureFullUrl(record, entry, { download: true })
-        .then((url) => {
-          video.src = url;
-          video.play().catch(() => {});
-        })
-        .catch(() => {
-          playingVideos.delete(entry.id);
-          notice("Could not load video");
-          scheduleRender();
-        });
       wireTileContext(tile, record, entry);
       return tile;
     }
@@ -514,6 +560,116 @@ export function mountNoteMedia({ store, sync, notice }) {
     return row;
   }
 
+  /**
+   * Compute a structural signature for `#note-media` so unrelated store `"change"`
+   * events (such as edits or sync updates on other notes) never rebuild the DOM.
+   */
+  function computeRenderSig() {
+    const id = store.activeId ?? "";
+    const record = id ? store.get(id) : undefined;
+    const locked = isLocked(record);
+    const files = locked ? [] : activeAttachments(id);
+    const pending = id && !locked ? (pendingJobs.get(id) ?? []) : [];
+    const showRec = Boolean(recording && (!id || recording.noteId === id));
+    return [
+      id,
+      locked ? "1" : "0",
+      showRec ? "R" : "",
+      files.map((f) => `${f.id}:${f.name}:${f.size}:${playingVideos.has(f.id) ? 1 : 0}`).join(","),
+      pending.map((p) => p.tempId).join(","),
+    ].join("|");
+  }
+
+  /** Update upload/download progress pill or file-size label in place without rebuilding `#note-media`. @param {string | undefined} fileId */
+  function updateProgressInPlace(fileId) {
+    if (!fileId) return;
+    const el = container.querySelector(`[data-file-id="${CSS.escape(fileId)}"]`);
+    if (!(el instanceof HTMLElement)) return;
+    const up = getUploadProgress(fileId);
+    const down = getDownloadProgress(fileId);
+
+    if (el.classList.contains("media-tile")) {
+      let prog = el.querySelector(".media-progress-pill");
+      if (up !== undefined && up < 1) {
+        el.querySelector(".media-dl-pill")?.remove();
+        if (!prog) {
+          prog = document.createElement("span");
+          prog.className = "media-progress-pill";
+          el.append(prog);
+        }
+        prog.textContent = "↑ " + Math.round(up * 100) + "%";
+      } else if (down !== undefined && down < 1) {
+        el.querySelector(".media-dl-pill")?.remove();
+        if (!prog) {
+          prog = document.createElement("span");
+          prog.className = "media-progress-pill";
+          el.append(prog);
+        }
+        prog.textContent = "↓ " + Math.round(down * 100) + "%";
+      } else {
+        prog?.remove();
+      }
+      return;
+    }
+
+    if (el.classList.contains("media-file-row")) {
+      const meta = el.querySelector(".media-file-size");
+      if (!meta) return;
+      if (up !== undefined && up < 1) {
+        meta.textContent = "↑ " + Math.round(up * 100) + "%";
+      } else if (down !== undefined && down < 1) {
+        meta.textContent = "↓ " + Math.round(down * 100) + "%";
+      } else {
+        const entry = activeAttachments(store.activeId).find((f) => f.id === fileId);
+        if (entry) {
+          meta.textContent =
+            !entry.localOnly && !isLocallyAvailableSync(entry.id)
+              ? "↓ " + formatBytes(entry.size)
+              : formatBytes(entry.size);
+        }
+      }
+    }
+  }
+
+  /** Update a tile thumbnail or downloaded state in place when a blob lands. @param {string | undefined} blobId */
+  function updateBlobInPlace(blobId) {
+    if (!blobId) {
+      scheduleRender();
+      return;
+    }
+    const id = store.activeId;
+    const files = activeAttachments(id);
+    const entry = files.find((f) => f.id === blobId || f.thumb === blobId);
+    if (!entry) return;
+    const el = container.querySelector(`[data-file-id="${CSS.escape(entry.id)}"]`);
+    if (!(el instanceof HTMLElement)) {
+      scheduleRender();
+      return;
+    }
+    if (el.classList.contains("media-tile")) {
+      const img = el.querySelector(".media-tile-img");
+      if (img instanceof HTMLImageElement && (!img.src || entry.thumb === blobId)) {
+        const url = getThumbUrlSync(entry);
+        if (url) img.src = url;
+      }
+      if (entry.id === blobId && isLocallyAvailableSync(entry.id)) {
+        el.querySelector(".media-dl-pill")?.remove();
+        el.querySelector(".media-progress-pill")?.remove();
+      }
+    } else if (el.classList.contains("media-file-row") && entry.id === blobId) {
+      updateProgressInPlace(entry.id);
+    }
+  }
+
+  /** Update one pending preparation row's percent label in place. @param {{ tempId: string, progress: number | null }} job */
+  function updatePendingProgressInPlace(job) {
+    const pct = container.querySelector(`.media-pending-pct[data-temp-id="${CSS.escape(job.tempId)}"]`);
+    if (pct) {
+      pct.textContent =
+        job.progress !== null ? "Preparing " + Math.round(job.progress * 100) + "%…" : "Preparing…";
+    }
+  }
+
   function render() {
     const id = store.activeId;
     const record = id ? store.get(id) : undefined;
@@ -521,10 +677,26 @@ export function mountNoteMedia({ store, sync, notice }) {
     const files = locked ? [] : activeAttachments(id);
     const pending = id && !locked ? (pendingJobs.get(id) ?? []) : [];
     const showRec = Boolean(recording && (!id || recording.noteId === id));
+    lastRenderSig = computeRenderSig();
+
+    // Release active <video> elements whose attachment left this note.
+    const liveIds = new Set(files.map((f) => f.id));
+    for (const [vidId, vidEl] of activeVideoEls) {
+      if (!liveIds.has(vidId)) {
+        try {
+          vidEl.pause();
+        } catch {
+          // Ignore pause error.
+        }
+        activeVideoEls.delete(vidId);
+        playingVideos.delete(vidId);
+      }
+    }
 
     const hasAnything = files.length > 0 || pending.length > 0 || showRec;
     container.hidden = !hasAnything;
     host.classList.toggle("has-media", hasAnything);
+    destroyVoicePlayers(container);
     if (!hasAnything) {
       container.replaceChildren();
       return;
@@ -555,15 +727,28 @@ export function mountNoteMedia({ store, sync, notice }) {
       frag.append(voiceGroup);
     }
 
-    // 2. Pictures and videos (Yap grid layout: 1 keeps aspect <= 350px; 2/4 -> 2 cols; 3/5+ -> 3 cols)
+    // 2. Pictures and videos (Yap row splitting: 1 keeps aspect <= 350px;
+    //    2+ partition into 2-col and 3-col rows on a 6-col grid so every row
+    //    fills the gallery width with zero empty bottom cells).
     const visuals = files.filter(isVisual);
     const pictures = visuals.filter(isPicture);
     if (visuals.length > 0) {
       const grid = document.createElement("div");
-      const cols = visuals.length === 1 ? 1 : visuals.length === 2 || visuals.length === 4 ? 2 : 3;
-      grid.className = "media-grid media-grid-" + cols;
-      for (const item of visuals) {
-        grid.append(renderVisualTile(record, item, pictures, visuals.length === 1));
+      if (visuals.length === 1) {
+        grid.className = "media-grid media-grid-1";
+        grid.append(renderVisualTile(record, visuals[0], pictures, true));
+      } else {
+        grid.className = "media-grid media-grid-6";
+        const rows = splitGalleryRows(visuals.length);
+        let cursor = 0;
+        for (const rowCols of rows) {
+          const spanClass = rowCols === 2 ? "span-3" : "span-2";
+          for (let i = 0; i < rowCols && cursor < visuals.length; i++, cursor++) {
+            const tile = renderVisualTile(record, visuals[cursor], pictures, false);
+            tile.classList.add(spanClass);
+            grid.append(tile);
+          }
+        }
       }
       frag.append(grid);
     }
@@ -591,6 +776,7 @@ export function mountNoteMedia({ store, sync, notice }) {
         label.textContent = job.name;
         const pct = document.createElement("span");
         pct.className = "media-pending-pct";
+        pct.dataset.tempId = job.tempId;
         pct.textContent =
           job.progress !== null ? "Preparing " + Math.round(job.progress * 100) + "%…" : "Preparing…";
         row.append(label, pct);
@@ -653,7 +839,7 @@ export function mountNoteMedia({ store, sync, notice }) {
           keepOriginal,
           onProgress: (p) => {
             entry.progress = p;
-            if (store.activeId === noteId) scheduleRender();
+            if (store.activeId === noteId) updatePendingProgressInPlace(entry);
           },
         });
         const meta = await storePreparedAttachment(prepared);
@@ -842,6 +1028,16 @@ export function mountNoteMedia({ store, sync, notice }) {
       }
       const cd = event.clipboardData;
       if (!cd) return;
+      const types = [...(cd.types || [])];
+      // Spreadsheets and word processors (Excel, Calc, Word, Google Docs) place
+      // a bitmap preview on the clipboard alongside copied text; let CodeMirror
+      // paste plain text when both text/plain and rich text are present.
+      if (
+        types.includes("text/plain") &&
+        (types.includes("text/html") || types.includes("text/rtf"))
+      ) {
+        return;
+      }
       /** @type {File[]} */
       const files = [];
       if (cd.items && cd.items.length > 0) {
@@ -897,7 +1093,7 @@ export function mountNoteMedia({ store, sync, notice }) {
 
   // ---- Store & file-store subscriptions ------------------------------------
   store.events.addEventListener("active", () => {
-    playingVideos.clear();
+    clearActiveVideos();
     pane.scrollTop = 0;
     closeGallery();
     scheduleRender();
@@ -908,13 +1104,20 @@ export function mountNoteMedia({ store, sync, notice }) {
   });
   store.events.addEventListener("lock", () => {
     stopVoicePlayback();
+    clearActiveVideos();
     closeGallery();
     scheduleRender();
   });
   store.events.addEventListener("unlock", scheduleRender);
-  store.events.addEventListener("change", scheduleRender);
-  fileEvents.addEventListener("blob", scheduleRender);
-  fileEvents.addEventListener("progress", scheduleRender);
+  store.events.addEventListener("change", () => {
+    if (computeRenderSig() !== lastRenderSig) scheduleRender();
+  });
+  fileEvents.addEventListener("blob", (event) => {
+    updateBlobInPlace(/** @type {CustomEvent} */ (event).detail?.id);
+  });
+  fileEvents.addEventListener("progress", (event) => {
+    updateProgressInPlace(/** @type {CustomEvent} */ (event).detail?.id);
+  });
 
   render();
 

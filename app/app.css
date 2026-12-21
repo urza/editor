@@ -1745,8 +1745,7 @@ body.shift-held #open-list .buffer-row:hover .buffer-close {
   max-width: 400px;
 }
 .media-grid-1 { grid-template-columns: minmax(0, 1fr); }
-.media-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.media-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.media-grid-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 
 .media-tile {
   position: relative;
@@ -1756,6 +1755,8 @@ body.shift-held #open-list .buffer-row:hover .buffer-close {
   cursor: pointer;
   user-select: none;
 }
+.media-tile.span-2 { grid-column: span 2; }
+.media-tile.span-3 { grid-column: span 3; }
 
 .media-tile.single {
   aspect-ratio: auto;

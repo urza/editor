@@ -1298,7 +1298,7 @@ pub async fn disk_remove<R: Runtime>(
     blocking(move || {
         let root = app.state::<Disk>().root(&root)?;
         let target = resolve(&root, &path, false)?;
-        let meta = fs::symlink_metadata(&target).map_err(|err| DiskError::io(err, &target))?;
+        let meta = std::fs::symlink_metadata(&target).map_err(|err| DiskError::io(err, &target))?;
         if meta.is_dir() {
             return Err(DiskError::at(
                 "permission",
@@ -1332,7 +1332,7 @@ pub async fn disk_remove_dir<R: Runtime>(
             ));
         }
         let target = resolve(&root, &path, true)?;
-        let meta = fs::symlink_metadata(&target).map_err(|err| DiskError::io(err, &target))?;
+        let meta = std::fs::symlink_metadata(&target).map_err(|err| DiskError::io(err, &target))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(DiskError::at(
                 "permission",
@@ -1349,8 +1349,42 @@ pub async fn disk_remove_dir<R: Runtime>(
     .await
 }
 
+/// Extensions that the OS shell executes directly as programs, scripts,
+/// installers, shortcuts, or app bundles. Never hand synced attachments with
+/// these extensions to `explorer.exe`, `open`, or `xdg-open`; reveal them in
+/// the file manager instead.
+const UNSAFE_LAUNCH_EXTS: &[&str] = &[
+    "action", "app", "appimage", "bash", "bat", "bin", "cmd", "com", "command", "cpl", "csh",
+    "desktop", "dll", "dmg", "dylib", "exe", "fish", "hta", "inf", "jar", "jnlp", "js", "jse",
+    "ksh", "lnk", "mpkg", "msc", "msi", "msp", "mst", "out", "php", "pif", "pkg", "pl", "ps1",
+    "psd1", "psm1", "py", "pyw", "rb", "reg", "run", "scf", "scpt", "scr", "sh", "so", "tool",
+    "url", "vbe", "vbs", "workflow", "wsf", "wsh", "zsh",
+];
+
+fn is_unsafe_to_launch(target: &Path, meta: &std::fs::Metadata) -> bool {
+    if meta.is_dir() {
+        return true;
+    }
+    if let Some(ext) = target.extension().and_then(|s| s.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if UNSAFE_LAUNCH_EXTS.binary_search(&lower.as_str()).is_ok() {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Open a file in the system default application: "Open in default app" on a
-/// desktop space-folder attachment tile.
+/// desktop space-folder attachment tile. Directories, scripts, executables,
+/// and app bundles fall back to revealing the file in the file manager so
+/// synced attachments can never execute directly.
 #[tauri::command]
 pub async fn disk_open_default<R: Runtime>(
     window: WebviewWindow<R>,
@@ -1362,6 +1396,17 @@ pub async fn disk_open_default<R: Runtime>(
     blocking(move || {
         let root = app.state::<Disk>().root(&root)?;
         let target = resolve(&root, &path, true)?;
+        let meta = std::fs::symlink_metadata(&target).map_err(|err| DiskError::io(err, &target))?;
+        if meta.file_type().is_symlink() {
+            return Err(DiskError::at(
+                "permission",
+                "refusing to open symlink",
+                &target,
+            ));
+        }
+        if is_unsafe_to_launch(&target, &meta) {
+            return reveal(&target);
+        }
         open_default(&target)
     })
     .await

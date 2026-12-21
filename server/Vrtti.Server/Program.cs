@@ -440,9 +440,9 @@ api.MapPost("/docs/{id}/revisions", async (HttpContext context, Db db, FileStore
         conn, id, rev, request.Kind, request.Content, meta,
         caller.Id, request.ClientTime, serverTime, space, prevSpace);
 
-    // Update active blob references only when the push is a delete tombstone or explicitly
+    // Update active blob references only when the push is a tombstone or explicitly
     // sends meta.files. Older clients pushing text without meta.files preserve existing refs.
-    if (request.Kind == "deleted")
+    if (request.Kind is "deleted" or "detached")
     {
         FileStore.UpdateDocRefs(conn, id, [], serverTime);
     }

@@ -580,7 +580,13 @@ export function assignDiskNames(files, encrypted) {
   for (const entry of files) {
     if (encrypted) {
       entry.diskName = entry.id;
-    } else if (entry.diskName && !taken.has(entry.diskName.toLowerCase())) {
+    } else if (
+      entry.diskName &&
+      // When switching from folder-enc to folder-plain, replace the hex blob id
+      // with a readable filename instead of keeping the encrypted diskName.
+      (entry.diskName !== entry.id || entry.name === entry.id) &&
+      !taken.has(entry.diskName.toLowerCase())
+    ) {
       taken.add(entry.diskName.toLowerCase());
     } else {
       entry.diskName = pickDiskAttachmentName(entry.name, taken);
