@@ -81,9 +81,16 @@ export function positionText(at) {
   if (at.selected) {
     const { lines, chars, words } = at.selected;
     const size = lines > 1 ? `${lines} lines, ${plural(chars, "character", "characters")}` : plural(chars, "character", "characters");
-    return `${size} selected · ${plural(words, "word", "words")}`;
+    if (typeof words === "number") return `${size} selected · ${plural(words, "word", "words")}`;
+    return `${size} selected`;
   }
-  return `Line ${at.line}, Column ${at.column} · ${plural(at.words, "word", "words")}`;
+  if (typeof at.words === "number") {
+    return `Line ${at.line}, Column ${at.column} · ${plural(at.words, "word", "words")}`;
+  }
+  if (at.sizeLabel) {
+    return `Line ${at.line.toLocaleString()}, Column ${at.column.toLocaleString()} · ${at.sizeLabel}`;
+  }
+  return `Line ${at.line}, Column ${at.column}`;
 }
 
 /**

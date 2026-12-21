@@ -25,6 +25,17 @@ fn main() {
             "disk_remove",
             "disk_reveal",
             "disk_prune",
+            "bigfile_open",
+            "bigfile_cancel",
+            "bigfile_window",
+            "bigfile_edit",
+            "bigfile_undo",
+            "bigfile_redo",
+            "bigfile_search",
+            "bigfile_replace_all",
+            "bigfile_save",
+            "bigfile_close",
+            "bigfile_read_range",
         ]),
     ))
     .expect("failed to run tauri-build");

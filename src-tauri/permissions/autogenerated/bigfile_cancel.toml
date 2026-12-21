@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bigfile-cancel"
+description = "Enables the bigfile_cancel command without any pre-configured scope."
+commands.allow = ["bigfile_cancel"]
+
+[[permission]]
+identifier = "deny-bigfile-cancel"
+description = "Denies the bigfile_cancel command without any pre-configured scope."
+commands.deny = ["bigfile_cancel"]

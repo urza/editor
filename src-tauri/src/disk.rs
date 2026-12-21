@@ -73,12 +73,17 @@ impl std::fmt::Display for DiskError {
 }
 
 impl DiskError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             path: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
     }
 
     fn at(code: &'static str, message: impl Into<String>, path: &Path) -> Self {
@@ -107,7 +112,7 @@ impl DiskError {
 
     /// `path` here is the file the call was about, which is not always the file
     /// the io error names (a temp file, for one), so both are kept.
-    fn io(err: io::Error, path: &Path) -> Self {
+    pub(crate) fn io(err: io::Error, path: &Path) -> Self {
         let code = match err.kind() {
             io::ErrorKind::NotFound => "notFound",
             io::ErrorKind::PermissionDenied => "permission",
@@ -305,7 +310,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn ms_of(time: SystemTime) -> f64 {
+pub(crate) fn ms_of(time: SystemTime) -> f64 {
     time.duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as f64)
         .unwrap_or(0.0)
@@ -328,7 +333,7 @@ fn canonical_for(kind: RootKind, path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn split_parent(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
+pub(crate) fn split_parent(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => Ok((parent, name)),
         _ => Err(io::Error::new(
@@ -683,6 +688,18 @@ impl Disk {
         Ok(stored.clone())
     }
 
+    /// Resolve a `(root_id, rel_path)` pair under the same root confinement
+    /// checks every `disk_*` command uses. Shared with `bigfile.rs`.
+    pub(crate) fn resolve_path(
+        &self,
+        root_id: &str,
+        rel: &str,
+        must_exist: bool,
+    ) -> Result<PathBuf, DiskError> {
+        let root = self.root(root_id)?;
+        resolve(&root, rel, must_exist)
+    }
+
     /// Also how a dropped or passed path becomes a root (lib.rs, §24): the
     /// same record a pick makes, so the page cannot tell the two apart.
     pub(crate) fn register(&self, kind: RootKind, path: PathBuf) -> Result<Root, DiskError> {
@@ -739,7 +756,7 @@ fn config_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
 /// Every command checks which webview called it, on top of the capability's
 /// origin rule. The labels are the ones lib.rs builds: "main" and "ws-<id>".
 /// Tauri events and commands are open by default, so this is the second lock.
-fn guard<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), DiskError> {
+pub(crate) fn guard<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), DiskError> {
     let label = window.label();
     if label == "main" || label.starts_with("ws-") {
         return Ok(());

@@ -9,6 +9,7 @@ import { run } from "../commands/registry.js";
 import { isDesktop } from "../model/capabilities.js";
 import { on } from "../model/channel.js";
 import { MAIN_WORKSPACE } from "../storage/idb.js";
+import { onNativeLargeProgress } from "../storage/largefile-native.js";
 import { BUILD } from "../version.js";
 
 // The keydown fallback for the chords the native menu carries
@@ -149,6 +150,10 @@ export function mountDesktop({ workspaces, folders, isBlankBuffer, onShellUpdate
   function dispatch(id, source, arg) {
     if (id === "shell.updateState") {
       onShellUpdate?.(arg);
+      return;
+    }
+    if (id === "bigfile.progress") {
+      onNativeLargeProgress(arg);
       return;
     }
     const now = performance.now();

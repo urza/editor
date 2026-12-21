@@ -16,3 +16,6 @@ server/**/data/
 
 # Local performance benchmark outputs written by tests/perf/run.mjs.
 tests/perf/results/
+
+# Local scratch/fixture files that must never be committed.
+ignore/

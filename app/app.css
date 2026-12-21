@@ -1521,6 +1521,227 @@ body.shift-held #open-list .buffer-row:hover .buffer-close {
 #editor-host .cm-locked .cm-content { color: var(--st-sidebar-label); font-style: italic; }
 #editor-host .cm-locked .cm-gutters { visibility: hidden; }
 
+/* ---- Large-file windowed editor (js/editor/largeview.js) ---------------- */
+/* Flex column only while a large file is active so small notes keep their
+   exact original layout. Bars sit above .cm-editor without overlapping line 1. */
+#editor-host.large-active {
+  display: flex;
+  flex-direction: column;
+}
+#editor-host.large-active .cm-editor {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+/* Desktop replaces CM6's window-local vertical scrollbar with the full-file
+   virtual scrollbar (#largefile-scrollbar) while keeping horizontal scrolling. */
+#editor-host.large-active:has(#largefile-scrollbar:not([hidden])) .cm-scroller {
+  padding-right: 16px;
+  scrollbar-width: none;
+}
+#editor-host.large-active:has(#largefile-scrollbar:not([hidden])) .cm-scroller::-webkit-scrollbar:vertical {
+  width: 0;
+}
+
+#largefile-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--st-background);
+}
+#largefile-loading[hidden] { display: none; }
+
+.lf-load-card {
+  width: min(380px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lf-load-name {
+  color: var(--st-foreground);
+  font-size: var(--ui-base);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lf-load-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--st-sidebar-bg);
+  overflow: hidden;
+}
+.lf-load-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--st-caret);
+  transition: width 60ms linear;
+}
+.lf-load-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.lf-load-meta {
+  color: var(--st-sidebar-label);
+  font-size: var(--ui-sm);
+  font-variant-numeric: tabular-nums;
+}
+#lf-load-cancel {
+  padding: 3px 10px;
+  border: 1px solid var(--st-selection-border);
+  border-radius: 3px;
+  background: var(--st-ui-bg);
+  color: var(--st-text-fg);
+  font: inherit;
+  font-size: var(--ui-sm);
+  cursor: pointer;
+}
+#lf-load-cancel:hover { background: var(--st-sidebar-selected); }
+
+#largefile-bar {
+  flex: none;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--st-ui-bg);
+  border-bottom: 1px solid var(--st-sidebar-bg);
+  color: var(--st-sidebar-label);
+  font-size: var(--ui-sm);
+}
+#largefile-bar[hidden] { display: none; }
+.lf-bar-info {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.lf-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+#largefile-bar button,
+#largefile-panel button {
+  padding: 3px 8px;
+  border: 1px solid var(--st-selection-border);
+  border-radius: 3px;
+  background: var(--st-sidebar-bg);
+  color: var(--st-text-fg);
+  font: inherit;
+  font-size: var(--ui-sm);
+  cursor: pointer;
+}
+#largefile-bar button:hover:not(:disabled),
+#largefile-panel button:hover:not(:disabled) {
+  background: var(--st-sidebar-selected);
+}
+#largefile-bar button:disabled,
+#largefile-panel button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+#largefile-bar button.lf-accent {
+  border-color: var(--st-caret);
+  color: var(--st-caret);
+}
+#largefile-panel button[aria-pressed="true"],
+#largefile-panel button[aria-expanded="true"] {
+  border-color: var(--st-caret);
+  background: rgba(249, 174, 88, 0.16);
+  color: var(--st-caret);
+}
+
+#largefile-panel {
+  flex: none;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--st-ui-bg);
+  border-bottom: 1px solid var(--st-sidebar-bg);
+}
+#largefile-panel[hidden] { display: none; }
+.lf-panel-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lf-panel-row[hidden] { display: none; }
+#largefile-panel input {
+  flex: 1 1 180px;
+  min-width: 120px;
+  padding: 4px 8px;
+  border: 1px solid var(--st-selection-border);
+  border-radius: 3px;
+  background: var(--st-sidebar-bg);
+  color: var(--st-foreground);
+  font: inherit;
+  font-size: var(--ui-sm);
+  outline: none;
+}
+#largefile-panel input:focus { border-color: var(--st-caret); }
+.lf-find-count {
+  color: var(--st-sidebar-label);
+  font-size: var(--ui-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#largefile-scrollbar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  z-index: 4;
+  background: rgba(34, 38, 42, 0.55);
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+}
+#largefile-scrollbar[hidden] { display: none; }
+#largefile-thumb {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 0;
+  min-height: 28px;
+  border-radius: 5px;
+  background: rgba(100, 115, 130, 0.72);
+  will-change: transform;
+}
+#largefile-scrollbar:hover #largefile-thumb,
+#largefile-scrollbar.dragging #largefile-thumb {
+  background: rgba(216, 222, 233, 0.6);
+}
+#largefile-scroll-tip {
+  position: absolute;
+  right: 18px;
+  padding: 3px 8px;
+  border-radius: 3px;
+  background: var(--st-sidebar-bg);
+  border: 1px solid var(--st-selection-border);
+  color: var(--st-foreground);
+  font-size: var(--ui-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+#largefile-scroll-tip[hidden] { display: none; }
+
 /* Settings overlay (js/ui/settings.js, architecture.md §9). Covers the editor
    area only, so the sidebar stays usable on a PC. z-index because the
    CodeMirror DOM is appended after this element and is positioned too.
@@ -3398,6 +3619,26 @@ html.phone .menu-item {
   padding: 6px 12px;
   font-size: var(--ui-base);
 }
+
+/* Large-file mobile compromise bar: touch-sized buttons above the windowed
+   editor, clearing the status-bar/notch area instead of .cm-content. */
+html.phone #largefile-bar {
+  padding: calc(var(--top-clear) + 4px) 8px 6px;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+html.phone #largefile-bar .lf-bar-actions {
+  gap: 4px;
+}
+html.phone #largefile-bar button,
+html.phone #largefile-panel button {
+  min-height: 36px;
+  padding: 4px 8px;
+}
+html.phone #editor-host.large-active:has(#largefile-bar:not([hidden])) .cm-content {
+  padding-top: 4px;
+}
+html.phone #largefile-scrollbar { display: none; }
 
 /* The row-length setting only means something here, and the sidebar "+" it
    replaces in this list is not on screen in phone mode. */

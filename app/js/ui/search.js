@@ -173,7 +173,10 @@ export function mountSearch({ store, folders, workspaces, editor }) {
     li.dataset.col = String(col);
     li.dataset.len = String(len);
     Object.assign(li.dataset, data);
-    li.title = line.trim();
+    const parts = preview(line, col, len);
+    // Keep title bounded to the snippet: assigning a 57 MB single line to
+    // `li.title` would copy megabytes into the DOM attribute table.
+    li.title = parts.before + parts.match + parts.after;
 
     const num = document.createElement("span");
     num.className = "hit-line";
@@ -182,7 +185,6 @@ export function mountSearch({ store, folders, workspaces, editor }) {
 
     const text = document.createElement("span");
     text.className = "hit-text";
-    const parts = preview(line, col, len);
     const mark = document.createElement("mark");
     mark.textContent = parts.match;
     text.append(parts.before, mark, parts.after);
@@ -396,6 +398,18 @@ export function mountSearch({ store, folders, workspaces, editor }) {
       if ((record.enc && !store.isUnlocked) || store.isPinLocked(record.id)) {
         run.locked++;
         continue;
+      }
+      // Skip large-file tabs and multi-MB unread disk files so Find in Files
+      // never pulls 55+ MB onto the main thread; large files have their own
+      // off-main-thread Ctrl+F search.
+      if (store.isLargeBuffer?.(record.id)) continue;
+      if (record.kind === "file" && record.file && typeof record.content !== "string") {
+        try {
+          const stat = await store.statFile?.(record.id);
+          if (stat && stat.size > MAX_BYTES) continue;
+        } catch {
+          continue;
+        }
       }
       // Awaited for every tab: a file-backed tab not shown yet is read from
       // its file here (architecture.md §23), as an encrypted one is decoded.

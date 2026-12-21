@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bigfile-redo"
+description = "Enables the bigfile_redo command without any pre-configured scope."
+commands.allow = ["bigfile_redo"]
+
+[[permission]]
+identifier = "deny-bigfile-redo"
+description = "Denies the bigfile_redo command without any pre-configured scope."
+commands.deny = ["bigfile_redo"]
