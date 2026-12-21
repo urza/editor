@@ -48,6 +48,7 @@
     "allow-bigfile-replace-all",
     "allow-bigfile-save",
     "allow-bigfile-close",
-    "allow-bigfile-read-range"
+    "allow-bigfile-read-range",
+    "allow-bigfile-format"
   ]
 }

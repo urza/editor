@@ -40,6 +40,7 @@ fn main() {
             "bigfile_save",
             "bigfile_close",
             "bigfile_read_range",
+            "bigfile_format",
         ]),
     ))
     .expect("failed to run tauri-build");

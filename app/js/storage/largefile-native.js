@@ -3,6 +3,7 @@
 // Keeps 50+ MB files in Rust's piece table and exchanges only small viewport
 // windows, tiny edit deltas, and throttled progress notifications over IPC.
 
+import { hasNativeLargeFormat } from "../model/capabilities.js";
 import { fromDiskError } from "./native.js";
 
 /** @type {Map<string, (p: { loadedBytes: number, totalBytes: number }) => void>} */
@@ -69,16 +70,19 @@ export const nativeLargeBackend = {
 
   /**
    * @param {string} sessionId
-   * @param {{ centerUtf16?: number, maxChars?: number, snapLine?: boolean, targetLine?: number }} opts
+   * @param {{ centerUtf16?: number, maxChars?: number, snapLine?: boolean, targetLine?: number, lexLang?: string }} opts
    */
   async window(sessionId, opts) {
-    return call("bigfile_window", {
+    /** @type {Record<string, any>} */
+    const args = {
       sessionId,
       centerUtf16: opts.centerUtf16 ?? 0,
       maxChars: opts.maxChars,
       snapLine: opts.snapLine,
       targetLine: opts.targetLine,
-    });
+    };
+    if (hasNativeLargeFormat && opts.lexLang) args.lexLang = opts.lexLang;
+    return call("bigfile_window", args);
   },
 
   /**
@@ -89,14 +93,20 @@ export const nativeLargeBackend = {
     return call("bigfile_edit", { sessionId, edits });
   },
 
-  /** @param {string} sessionId @param {number} [maxChars] */
-  async undo(sessionId, maxChars) {
-    return call("bigfile_undo", { sessionId, maxChars });
+  /** @param {string} sessionId @param {number} [maxChars] @param {string} [lexLang] */
+  async undo(sessionId, maxChars, lexLang) {
+    /** @type {Record<string, any>} */
+    const args = { sessionId, maxChars };
+    if (hasNativeLargeFormat && lexLang) args.lexLang = lexLang;
+    return call("bigfile_undo", args);
   },
 
-  /** @param {string} sessionId @param {number} [maxChars] */
-  async redo(sessionId, maxChars) {
-    return call("bigfile_redo", { sessionId, maxChars });
+  /** @param {string} sessionId @param {number} [maxChars] @param {string} [lexLang] */
+  async redo(sessionId, maxChars, lexLang) {
+    /** @type {Record<string, any>} */
+    const args = { sessionId, maxChars };
+    if (hasNativeLargeFormat && lexLang) args.lexLang = lexLang;
+    return call("bigfile_redo", args);
   },
 
   /**
@@ -109,10 +119,45 @@ export const nativeLargeBackend = {
 
   /**
    * @param {string} sessionId
-   * @param {{ query: string, replacement: string, matchCase: boolean, centerUtf16: number, maxChars?: number }} opts
+   * @param {{ query: string, replacement: string, matchCase: boolean, centerUtf16: number, maxChars?: number, lexLang?: string }} opts
    */
   async replaceAll(sessionId, opts) {
-    return call("bigfile_replace_all", { sessionId, ...opts });
+    /** @type {Record<string, any>} */
+    const args = {
+      sessionId,
+      query: opts.query,
+      replacement: opts.replacement,
+      matchCase: opts.matchCase,
+      centerUtf16: opts.centerUtf16,
+      maxChars: opts.maxChars,
+    };
+    if (hasNativeLargeFormat && opts.lexLang) args.lexLang = opts.lexLang;
+    return call("bigfile_replace_all", args);
+  },
+
+  /**
+   * @param {string} sessionId
+   * @param {{ lang: string, formatId: string, cursorUtf16?: number, maxChars?: number }} opts
+   * @param {(p: { loadedBytes: number, totalBytes: number }) => void} onProgress
+   */
+  async format(sessionId, opts, onProgress) {
+    if (!hasNativeLargeFormat) {
+      const err = new Error("Update desktop app to format large files");
+      /** @type {any} */ (err).code = "unsupported";
+      throw err;
+    }
+    progressListeners.set(opts.formatId, onProgress);
+    try {
+      return await call("bigfile_format", {
+        sessionId,
+        lang: opts.lang,
+        formatId: opts.formatId,
+        cursorUtf16: opts.cursorUtf16 ?? 0,
+        maxChars: opts.maxChars,
+      });
+    } finally {
+      progressListeners.delete(opts.formatId);
+    }
   },
 
   /**

@@ -52,6 +52,11 @@ export const hasShellUpdater =
 export const hasNativeLargeFiles =
   isDesktop && /** @type {any} */ (window).vrttiDesktop?.largeFiles === true;
 
+// Native Rust large-file streaming format (`bigfile_format`) and per-window
+// lexical start state (`lexLang` on `bigfile_window`). Older shells lack it.
+export const hasNativeLargeFormat =
+  isDesktop && /** @type {any} */ (window).vrttiDesktop?.largeFileFormat === true;
+
 // "Can this device open files and folders at all?" Every gate about disk asks
 // this one, because the shell reaches disk through Rust and needs no browser
 // API (architecture.md §17). hasFileSystemAccess stays the narrower fact, and

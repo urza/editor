@@ -18,6 +18,7 @@ use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State, WebviewWindow};
 
+use crate::bigfile_lang;
 use crate::disk::{self, Disk, DiskError};
 
 /// Read buffer size while streaming a file from disk (1 MiB).
@@ -77,7 +78,7 @@ struct EditOp {
 }
 
 #[derive(Debug, Clone)]
-struct UndoEntry {
+struct EditUndoEntry {
     /// Inverse operations to restore the previous state.
     undo_ops: Vec<EditOp>,
     /// Forward operations to re-apply on redo.
@@ -88,6 +89,24 @@ struct UndoEntry {
     after_cursor: usize,
     timestamp_ms: u64,
     coalesceable: bool,
+}
+
+/// Zero-copy pointer-swap snapshot for whole-document format undo/redo.
+/// Holds only the *inactive* buffer so active + undo never duplicates either copy.
+#[derive(Debug)]
+struct DocSnapshot {
+    alt_original: String,
+    alt_add_buf: String,
+    alt_pieces: Vec<Piece>,
+    alt_max_line_utf16: usize,
+    before_cursor: usize,
+    after_cursor: usize,
+}
+
+#[derive(Debug)]
+enum UndoEntry {
+    Edits(EditUndoEntry),
+    Snapshot(DocSnapshot),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,6 +133,21 @@ pub struct WindowSlice {
     pub can_undo: bool,
     pub can_redo: bool,
     pub is_long_line: bool,
+    pub start_lex_state: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatResult {
+    pub changed: bool,
+    pub window: WindowSlice,
+    pub total_utf16: usize,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+    pub max_line_utf16: usize,
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,6 +411,76 @@ fn append_normalized(
     }
 }
 
+/// Build ~64 KiB UTF-8-aligned pieces and line statistics from a normalized string.
+fn build_pieces(original: &str) -> (Vec<Piece>, usize, usize, usize) {
+    let mut pieces = Vec::with_capacity((original.len() / INITIAL_PIECE_BYTES).max(1) + 1);
+    let mut total_utf16 = 0usize;
+    let mut total_newlines = 0usize;
+    let mut max_line_utf16 = 0usize;
+    let mut cur_line_utf16 = 0usize;
+
+    let len = original.len();
+    let mut pos = 0usize;
+    while pos < len {
+        let mut end = (pos + INITIAL_PIECE_BYTES).min(len);
+        while end < len && !original.is_char_boundary(end) {
+            end += 1;
+        }
+        let slice = &original[pos..end];
+        let (u16_len, nl) = scan_stats(slice);
+        // Track longest line length cheaply using the already-computed stats.
+        if nl == 0 {
+            cur_line_utf16 += u16_len;
+            if cur_line_utf16 > max_line_utf16 {
+                max_line_utf16 = cur_line_utf16;
+            }
+        } else {
+            let sbytes = slice.as_bytes();
+            let is_ascii = slice.len() == u16_len;
+            let mut seg_start = 0usize;
+            for (i, &b) in sbytes.iter().enumerate() {
+                if b == b'\n' {
+                    let part = if is_ascii {
+                        i - seg_start
+                    } else {
+                        scan_stats(&slice[seg_start..i]).0
+                    };
+                    cur_line_utf16 += part;
+                    if cur_line_utf16 > max_line_utf16 {
+                        max_line_utf16 = cur_line_utf16;
+                    }
+                    cur_line_utf16 = 0;
+                    seg_start = i + 1;
+                }
+            }
+            if seg_start < sbytes.len() {
+                let tail = if is_ascii {
+                    sbytes.len() - seg_start
+                } else {
+                    scan_stats(&slice[seg_start..]).0
+                };
+                cur_line_utf16 = tail;
+                if cur_line_utf16 > max_line_utf16 {
+                    max_line_utf16 = cur_line_utf16;
+                }
+            }
+        }
+
+        pieces.push(Piece {
+            source: Source::Original,
+            byte_start: pos,
+            byte_len: end - pos,
+            utf16_len: u16_len,
+            newlines: nl,
+        });
+        total_utf16 += u16_len;
+        total_newlines += nl;
+        pos = end;
+    }
+
+    (pieces, total_utf16, total_newlines + 1, max_line_utf16)
+}
+
 /// Core piece-table document. Holds the full file text plus an append-only
 /// edit buffer and a vector of ~64 KiB UTF-8-aligned pieces.
 pub struct PieceDoc {
@@ -392,77 +496,17 @@ pub struct PieceDoc {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     clean_undo_depth: Option<usize>,
+    /// Normalized language family currently cached in `lex_states`.
+    lex_lang: String,
+    /// Lazy per-piece end lexical states (`lex_states[i]` = state after `pieces[i]`).
+    /// Computed only up to the furthest viewed piece and truncated on edit.
+    lex_states: Vec<u8>,
 }
 
 impl PieceDoc {
     /// Build a piece table from an already-normalized UTF-8 string.
     pub fn from_normalized(original: String, crlf: bool) -> Self {
-        let mut pieces = Vec::with_capacity((original.len() / INITIAL_PIECE_BYTES).max(1) + 1);
-        let mut total_utf16 = 0usize;
-        let mut total_newlines = 0usize;
-        let mut max_line_utf16 = 0usize;
-        let mut cur_line_utf16 = 0usize;
-
-        let bytes = original.as_bytes();
-        let len = bytes.len();
-        let mut pos = 0usize;
-        while pos < len {
-            let mut end = (pos + INITIAL_PIECE_BYTES).min(len);
-            while end < len && !original.is_char_boundary(end) {
-                end += 1;
-            }
-            let slice = &original[pos..end];
-            let (u16_len, nl) = scan_stats(slice);
-            // Track longest line length cheaply using the already-computed stats.
-            if nl == 0 {
-                cur_line_utf16 += u16_len;
-                if cur_line_utf16 > max_line_utf16 {
-                    max_line_utf16 = cur_line_utf16;
-                }
-            } else {
-                let sbytes = slice.as_bytes();
-                let is_ascii = slice.len() == u16_len;
-                let mut seg_start = 0usize;
-                for (i, &b) in sbytes.iter().enumerate() {
-                    if b == b'\n' {
-                        let part = if is_ascii {
-                            i - seg_start
-                        } else {
-                            scan_stats(&slice[seg_start..i]).0
-                        };
-                        cur_line_utf16 += part;
-                        if cur_line_utf16 > max_line_utf16 {
-                            max_line_utf16 = cur_line_utf16;
-                        }
-                        cur_line_utf16 = 0;
-                        seg_start = i + 1;
-                    }
-                }
-                if seg_start < sbytes.len() {
-                    let tail = if is_ascii {
-                        sbytes.len() - seg_start
-                    } else {
-                        scan_stats(&slice[seg_start..]).0
-                    };
-                    cur_line_utf16 = tail;
-                    if cur_line_utf16 > max_line_utf16 {
-                        max_line_utf16 = cur_line_utf16;
-                    }
-                }
-            }
-
-            pieces.push(Piece {
-                source: Source::Original,
-                byte_start: pos,
-                byte_len: end - pos,
-                utf16_len: u16_len,
-                newlines: nl,
-            });
-            total_utf16 += u16_len;
-            total_newlines += nl;
-            pos = end;
-        }
-
+        let (pieces, total_utf16, total_lines, max_line_utf16) = build_pieces(&original);
         let total_bytes = original.len();
         Self {
             original,
@@ -470,13 +514,15 @@ impl PieceDoc {
             pieces,
             total_bytes,
             total_utf16,
-            total_lines: total_newlines + 1,
+            total_lines,
             max_line_utf16,
             crlf,
             dirty: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clean_undo_depth: Some(0),
+            lex_lang: String::new(),
+            lex_states: Vec::new(),
         }
     }
 
@@ -768,13 +814,83 @@ impl PieceDoc {
         self.total_utf16
     }
 
+    /// Compute the exact 1-byte lexical state at `offset_utf16` for `lang`,
+    /// lazily caching piece end states up to the piece holding `offset_utf16`.
+    /// Opening at offset 0 scans zero pieces.
+    pub fn lex_state_at_utf16(&mut self, lang: &str, offset_utf16: usize) -> u8 {
+        let family = bigfile_lang::normalize_lex_lang(lang);
+        if family.is_empty() || offset_utf16 == 0 || self.pieces.is_empty() {
+            return bigfile_lang::LEX_NORMAL;
+        }
+        let target = offset_utf16.min(self.total_utf16);
+        if self.lex_lang != family {
+            self.lex_lang.clear();
+            self.lex_lang.push_str(family);
+            self.lex_states.clear();
+        }
+
+        let mut acc_u16 = 0usize;
+        let mut hit_idx = self.pieces.len() - 1;
+        let mut hit_rel = self.pieces[hit_idx].utf16_len;
+        for (i, &p) in self.pieces.iter().enumerate() {
+            if acc_u16 + p.utf16_len >= target {
+                hit_idx = i;
+                hit_rel = target - acc_u16;
+                break;
+            }
+            acc_u16 += p.utf16_len;
+        }
+
+        while self.lex_states.len() < hit_idx {
+            let idx = self.lex_states.len();
+            let prev = if idx == 0 {
+                bigfile_lang::LEX_NORMAL
+            } else {
+                self.lex_states[idx - 1]
+            };
+            let s = self.piece_str(self.pieces[idx]);
+            let next = bigfile_lang::advance_lex_state(family, prev, s);
+            self.lex_states.push(next);
+        }
+
+        let entry = if hit_idx == 0 {
+            bigfile_lang::LEX_NORMAL
+        } else {
+            self.lex_states[hit_idx - 1]
+        };
+        if hit_rel == 0 {
+            return entry;
+        }
+        let p = self.pieces[hit_idx];
+        let s = self.piece_str(p);
+        let b = utf16_to_byte(s, p.utf16_len, hit_rel);
+        bigfile_lang::advance_lex_state(family, entry, &s[..b])
+    }
+
+    /// Compare `other` against the piece table without flattening the piece table.
+    fn equals_str(&self, other: &str) -> bool {
+        if other.len() != self.total_bytes {
+            return false;
+        }
+        let mut pos = 0usize;
+        for &p in &self.pieces {
+            let s = self.piece_str(p);
+            if &other.as_bytes()[pos..pos + s.len()] != s.as_bytes() {
+                return false;
+            }
+            pos += s.len();
+        }
+        pos == other.len()
+    }
+
     /// Extract a window around `center_utf16` (or starting at `line_no` if given).
     pub fn window(
-        &self,
+        &mut self,
         center_utf16: usize,
         max_chars: usize,
         snap_line: bool,
         target_line: Option<usize>,
+        lex_lang: Option<&str>,
     ) -> WindowSlice {
         let cap = max_chars.clamp(4096, 256 * 1024);
         let center = match target_line {
@@ -819,6 +935,10 @@ impl PieceDoc {
         let actual_u16 = scan_stats(&text).0;
         let win_end = win_start + actual_u16;
         let (start_line, start_col) = self.line_col_at_utf16(win_start);
+        let start_lex_state = match lex_lang {
+            Some(lang) if !lang.is_empty() => self.lex_state_at_utf16(lang, win_start),
+            _ => bigfile_lang::LEX_NORMAL,
+        };
 
         let mut max_in_win = 0usize;
         for seg in text.split('\n') {
@@ -826,7 +946,10 @@ impl PieceDoc {
                 max_in_win = seg.len();
             }
         }
-        let is_long_line = start_col > 1 || max_in_win > LONG_LINE_MARK || self.max_line_utf16 > LONG_LINE_MARK;
+        // Scope long-line window sizing to the visible window itself so one
+        // long JSON string elsewhere in a 500k-line file does not shrink every
+        // normal window.
+        let is_long_line = start_col > 1 || max_in_win > LONG_LINE_MARK;
 
         WindowSlice {
             text,
@@ -842,6 +965,7 @@ impl PieceDoc {
             can_undo: !self.undo_stack.is_empty(),
             can_redo: !self.redo_stack.is_empty(),
             is_long_line,
+            start_lex_state,
         }
     }
 
@@ -856,6 +980,7 @@ impl PieceDoc {
         let mut next_pieces: Vec<Piece> = Vec::with_capacity(self.pieces.len() + 2);
         let mut acc = 0usize;
         let mut inserted = false;
+        let mut first_dirty: Option<usize> = None;
 
         let new_piece = if !insert.is_empty() {
             let byte_start = self.add_buf.len();
@@ -891,6 +1016,11 @@ impl PieceDoc {
             if p_end <= from {
                 push_coalesced(&mut next_pieces, p);
                 continue;
+            }
+            if first_dirty.is_none() {
+                // Back up one piece so any coalescing into the preceding piece
+                // never leaves a stale cached lexical state behind.
+                first_dirty = Some(next_pieces.len().saturating_sub(1));
             }
             if p_start >= to {
                 if !inserted {
@@ -941,12 +1071,18 @@ impl PieceDoc {
         }
 
         if !inserted {
+            if first_dirty.is_none() {
+                first_dirty = Some(next_pieces.len().saturating_sub(1));
+            }
             if let Some(np) = new_piece {
                 push_coalesced(&mut next_pieces, np);
             }
         }
 
         self.pieces = next_pieces;
+        if let Some(dirty_idx) = first_dirty {
+            self.lex_states.truncate(dirty_idx);
+        }
         self.recompute_totals();
     }
 
@@ -1024,7 +1160,7 @@ impl PieceDoc {
 
         let mut merged = false;
         if coalesceable {
-            if let Some(top) = self.undo_stack.last_mut() {
+            if let Some(UndoEntry::Edits(top)) = self.undo_stack.last_mut() {
                 if top.coalesceable
                     && now.saturating_sub(top.timestamp_ms) <= UNDO_COALESCE_MS
                     && top.redo_ops.len() == 1
@@ -1063,14 +1199,14 @@ impl PieceDoc {
         }
 
         if !merged {
-            self.undo_stack.push(UndoEntry {
+            self.undo_stack.push(UndoEntry::Edits(EditUndoEntry {
                 undo_ops,
                 redo_ops,
                 before_cursor,
                 after_cursor,
                 timestamp_ms: now,
                 coalesceable,
-            });
+            }));
             if self.undo_stack.len() > MAX_UNDO_ENTRIES {
                 let drop_n = self.undo_stack.len() - MAX_UNDO_ENTRIES;
                 self.undo_stack.drain(0..drop_n);
@@ -1082,17 +1218,35 @@ impl PieceDoc {
         self.edit_result()
     }
 
-    pub fn undo(&mut self, max_chars: usize) -> UndoRedoResult {
-        let Some(entry) = self.undo_stack.pop() else {
+    /// Swap the active document buffers with a whole-doc snapshot in O(1).
+    fn swap_snapshot(&mut self, snap: &mut DocSnapshot) {
+        std::mem::swap(&mut self.original, &mut snap.alt_original);
+        std::mem::swap(&mut self.add_buf, &mut snap.alt_add_buf);
+        std::mem::swap(&mut self.pieces, &mut snap.alt_pieces);
+        std::mem::swap(&mut self.max_line_utf16, &mut snap.alt_max_line_utf16);
+        self.lex_states.clear();
+        self.recompute_totals();
+    }
+
+    pub fn undo(&mut self, max_chars: usize, lex_lang: Option<&str>) -> UndoRedoResult {
+        let Some(mut entry) = self.undo_stack.pop() else {
             return self.empty_undo_redo();
         };
-        for op in &entry.undo_ops {
-            self.replace_raw(op.pos, op.pos + op.remove_utf16, &op.insert);
-        }
-        let cursor = entry.before_cursor.min(self.total_utf16);
+        let cursor = match &mut entry {
+            UndoEntry::Edits(e) => {
+                for op in &e.undo_ops {
+                    self.replace_raw(op.pos, op.pos + op.remove_utf16, &op.insert);
+                }
+                e.before_cursor.min(self.total_utf16)
+            }
+            UndoEntry::Snapshot(snap) => {
+                self.swap_snapshot(snap);
+                snap.before_cursor.min(self.total_utf16)
+            }
+        };
         self.redo_stack.push(entry);
         self.dirty = self.clean_undo_depth != Some(self.undo_stack.len());
-        let win = self.window(cursor, max_chars, true, None);
+        let win = self.window(cursor, max_chars, true, None, lex_lang);
         UndoRedoResult {
             ok: true,
             cursor_utf16: cursor,
@@ -1106,17 +1260,25 @@ impl PieceDoc {
         }
     }
 
-    pub fn redo(&mut self, max_chars: usize) -> UndoRedoResult {
-        let Some(entry) = self.redo_stack.pop() else {
+    pub fn redo(&mut self, max_chars: usize, lex_lang: Option<&str>) -> UndoRedoResult {
+        let Some(mut entry) = self.redo_stack.pop() else {
             return self.empty_undo_redo();
         };
-        for op in &entry.redo_ops {
-            self.replace_raw(op.pos, op.pos + op.remove_utf16, &op.insert);
-        }
-        let cursor = entry.after_cursor.min(self.total_utf16);
+        let cursor = match &mut entry {
+            UndoEntry::Edits(e) => {
+                for op in &e.redo_ops {
+                    self.replace_raw(op.pos, op.pos + op.remove_utf16, &op.insert);
+                }
+                e.after_cursor.min(self.total_utf16)
+            }
+            UndoEntry::Snapshot(snap) => {
+                self.swap_snapshot(snap);
+                snap.after_cursor.min(self.total_utf16)
+            }
+        };
         self.undo_stack.push(entry);
         self.dirty = self.clean_undo_depth != Some(self.undo_stack.len());
-        let win = self.window(cursor, max_chars, true, None);
+        let win = self.window(cursor, max_chars, true, None, lex_lang);
         UndoRedoResult {
             ok: true,
             cursor_utf16: cursor,
@@ -1128,6 +1290,131 @@ impl PieceDoc {
             can_undo: !self.undo_stack.is_empty(),
             can_redo: !self.redo_stack.is_empty(),
         }
+    }
+
+    /// Single-pass streaming format across all pieces with progress and cancel.
+    /// Keeps at most one swap-pointer snapshot in undo history so Ctrl+Z undoes
+    /// a 57 MB format in O(1) without doubling memory across repeated runs.
+    pub fn format_doc<F>(
+        &mut self,
+        lang: &str,
+        cursor_utf16: usize,
+        max_chars: usize,
+        cancelled: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<FormatResult, DiskError>
+    where
+        F: FnMut(u64, u64),
+    {
+        let Some(mut formatter) = bigfile_lang::StreamFormatter::new(lang) else {
+            let win = self.window(cursor_utf16, max_chars, true, None, Some(lang));
+            return Ok(FormatResult {
+                changed: false,
+                window: win,
+                total_utf16: self.total_utf16,
+                total_lines: self.total_lines,
+                total_bytes: self.total_bytes,
+                max_line_utf16: self.max_line_utf16,
+                dirty: self.dirty,
+                can_undo: !self.undo_stack.is_empty(),
+                can_redo: !self.redo_stack.is_empty(),
+            });
+        };
+
+        let total = self.total_bytes as u64;
+        on_progress(0, total);
+        let mut formatted = String::with_capacity(self.total_bytes + self.total_bytes / 6 + 64);
+        let mut processed = 0u64;
+
+        for &p in &self.pieces {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(DiskError::new("cancelled", "format cancelled"));
+            }
+            let s = self.piece_str(p);
+            formatter.push(s, &mut formatted);
+            processed += s.len() as u64;
+            on_progress(processed.min(total), total);
+        }
+        formatter.finish(&mut formatted);
+
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DiskError::new("cancelled", "format cancelled"));
+        }
+
+        if self.equals_str(&formatted) {
+            on_progress(total, total);
+            let win = self.window(cursor_utf16, max_chars, true, None, Some(lang));
+            return Ok(FormatResult {
+                changed: false,
+                window: win,
+                total_utf16: self.total_utf16,
+                total_lines: self.total_lines,
+                total_bytes: self.total_bytes,
+                max_line_utf16: self.max_line_utf16,
+                dirty: self.dirty,
+                can_undo: !self.undo_stack.is_empty(),
+                can_redo: !self.redo_stack.is_empty(),
+            });
+        }
+
+        let (new_pieces, new_utf16, new_lines, new_max_line) = build_pieces(&formatted);
+        let new_bytes = formatted.len();
+        let before_cursor = cursor_utf16.min(self.total_utf16);
+        // Preserve approximate relative position through the format.
+        let after_cursor = if self.total_utf16 > 0 {
+            ((before_cursor as u128 * new_utf16 as u128) / self.total_utf16 as u128) as usize
+        } else {
+            0
+        };
+
+        // Keep at most one large buffer snapshot in memory at a time.
+        self.redo_stack.clear();
+        if self.undo_stack.iter().any(|e| matches!(e, UndoEntry::Snapshot(_))) {
+            self.undo_stack.retain(|e| !matches!(e, UndoEntry::Snapshot(_)));
+            self.clean_undo_depth = None;
+        }
+        if self.clean_undo_depth.is_some_and(|d| d > self.undo_stack.len()) {
+            self.clean_undo_depth = None;
+        }
+
+        let prev_original = std::mem::replace(&mut self.original, formatted);
+        let prev_add_buf = std::mem::take(&mut self.add_buf);
+        let prev_pieces = std::mem::replace(&mut self.pieces, new_pieces);
+        let prev_max_line = std::mem::replace(&mut self.max_line_utf16, new_max_line);
+
+        self.total_bytes = new_bytes;
+        self.total_utf16 = new_utf16;
+        self.total_lines = new_lines;
+        self.lex_states.clear();
+
+        self.undo_stack.push(UndoEntry::Snapshot(DocSnapshot {
+            alt_original: prev_original,
+            alt_add_buf: prev_add_buf,
+            alt_pieces: prev_pieces,
+            alt_max_line_utf16: prev_max_line,
+            before_cursor,
+            after_cursor,
+        }));
+        self.dirty = self.clean_undo_depth != Some(self.undo_stack.len());
+
+        on_progress(total, total);
+        let next_cap = if self.total_lines <= 50 && self.max_line_utf16 > LONG_LINE_MARK {
+            max_chars.min(48 * 1024)
+        } else {
+            max_chars
+        };
+        let win = self.window(after_cursor, next_cap, true, None, Some(lang));
+        Ok(FormatResult {
+            changed: true,
+            window: win,
+            total_utf16: self.total_utf16,
+            total_lines: self.total_lines,
+            total_bytes: self.total_bytes,
+            max_line_utf16: self.max_line_utf16,
+            dirty: self.dirty,
+            can_undo: !self.undo_stack.is_empty(),
+            can_redo: !self.redo_stack.is_empty(),
+        })
     }
 
     fn edit_result(&self) -> EditResult {
@@ -1448,9 +1735,10 @@ impl PieceDoc {
         match_case: bool,
         center_utf16: usize,
         max_chars: usize,
+        lex_lang: Option<&str>,
     ) -> ReplaceAllResult {
         if query.is_empty() {
-            let win = self.window(center_utf16, max_chars, true, None);
+            let win = self.window(center_utf16, max_chars, true, None, lex_lang);
             return ReplaceAllResult {
                 replaced: 0,
                 window: win,
@@ -1477,7 +1765,7 @@ impl PieceDoc {
         if replaced > 0 {
             self.apply_edits(&hits);
         }
-        let win = self.window(center_utf16.min(self.total_utf16), max_chars, true, None);
+        let win = self.window(center_utf16.min(self.total_utf16), max_chars, true, None, lex_lang);
         ReplaceAllResult {
             replaced,
             window: win,
@@ -1720,7 +2008,7 @@ pub async fn bigfile_open<R: Runtime>(
             .resolve_path(&root_clone, &path_clone, true)?;
 
         let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
-        let (doc, mtime) = PieceDoc::load_from_path(&target, &cancel, |loaded, total| {
+        let (mut doc, mtime) = PieceDoc::load_from_path(&target, &cancel, |loaded, total| {
             let now = Instant::now();
             if loaded == 0 || loaded >= total || now.duration_since(last_emit) >= PROGRESS_INTERVAL
             {
@@ -1740,7 +2028,7 @@ pub async fn bigfile_open<R: Runtime>(
         } else {
             max_chars
         };
-        let window_slice = doc.window(0, initial_cap, true, None);
+        let window_slice = doc.window(0, initial_cap, true, None, None);
         let total_bytes = doc.total_bytes;
         let total_utf16 = doc.total_utf16;
         let total_lines = doc.total_lines;
@@ -1808,14 +2096,15 @@ pub async fn bigfile_window<R: Runtime>(
     max_chars: Option<usize>,
     snap_line: Option<bool>,
     target_line: Option<usize>,
+    lex_lang: Option<String>,
 ) -> Result<WindowSlice, DiskError> {
     disk::guard(&window)?;
     let (doc, _, _, _) = bigfiles.get_session(window.label(), &session_id)?;
     let cap = max_chars.unwrap_or(64 * 1024);
     let snap = snap_line.unwrap_or(true);
     blocking(move || {
-        let guard = doc.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.window(center_utf16, cap, snap, target_line))
+        let mut guard = doc.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.window(center_utf16, cap, snap, target_line, lex_lang.as_deref()))
     })
     .await
 }
@@ -1842,13 +2131,14 @@ pub async fn bigfile_undo<R: Runtime>(
     bigfiles: State<'_, BigFiles>,
     session_id: String,
     max_chars: Option<usize>,
+    lex_lang: Option<String>,
 ) -> Result<UndoRedoResult, DiskError> {
     disk::guard(&window)?;
     let (doc, _, _, _) = bigfiles.get_session(window.label(), &session_id)?;
     let cap = max_chars.unwrap_or(64 * 1024);
     blocking(move || {
         let mut guard = doc.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.undo(cap))
+        Ok(guard.undo(cap, lex_lang.as_deref()))
     })
     .await
 }
@@ -1859,13 +2149,14 @@ pub async fn bigfile_redo<R: Runtime>(
     bigfiles: State<'_, BigFiles>,
     session_id: String,
     max_chars: Option<usize>,
+    lex_lang: Option<String>,
 ) -> Result<UndoRedoResult, DiskError> {
     disk::guard(&window)?;
     let (doc, _, _, _) = bigfiles.get_session(window.label(), &session_id)?;
     let cap = max_chars.unwrap_or(64 * 1024);
     blocking(move || {
         let mut guard = doc.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.redo(cap))
+        Ok(guard.redo(cap, lex_lang.as_deref()))
     })
     .await
 }
@@ -1910,15 +2201,76 @@ pub async fn bigfile_replace_all<R: Runtime>(
     match_case: bool,
     center_utf16: usize,
     max_chars: Option<usize>,
+    lex_lang: Option<String>,
 ) -> Result<ReplaceAllResult, DiskError> {
     disk::guard(&window)?;
     let (doc, _, _, _) = bigfiles.get_session(window.label(), &session_id)?;
     let cap = max_chars.unwrap_or(64 * 1024);
     blocking(move || {
         let mut guard = doc.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.replace_all(&query, &replacement, match_case, center_utf16, cap))
+        Ok(guard.replace_all(
+            &query,
+            &replacement,
+            match_case,
+            center_utf16,
+            cap,
+            lex_lang.as_deref(),
+        ))
     })
     .await
+}
+
+/// Stream-format an open large-file session on a background thread with
+/// progress notifications (`bigfile.progress`) and cancellation via `bigfile_cancel`.
+#[tauri::command]
+pub async fn bigfile_format<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: AppHandle<R>,
+    bigfiles: State<'_, BigFiles>,
+    session_id: String,
+    lang: String,
+    format_id: String,
+    cursor_utf16: Option<usize>,
+    max_chars: Option<usize>,
+) -> Result<FormatResult, DiskError> {
+    disk::guard(&window)?;
+    let (doc, _, _, _) = bigfiles.get_session(window.label(), &session_id)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = bigfiles.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(format_id.clone(), Arc::clone(&cancel));
+    }
+
+    let win_clone = window.clone();
+    let format_id_clone = format_id.clone();
+    let cursor = cursor_utf16.unwrap_or(0);
+    let cap = max_chars.unwrap_or(96 * 1024);
+
+    let res = blocking(move || {
+        let mut guard = doc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
+        guard.format_doc(&lang, cursor, cap, &cancel, |done, total| {
+            let now = Instant::now();
+            if done == 0 || done >= total || now.duration_since(last_emit) >= PROGRESS_INTERVAL {
+                last_emit = now;
+                let payload = serde_json::json!({
+                    "openId": format_id_clone,
+                    "loadedBytes": done,
+                    "totalBytes": total,
+                });
+                crate::send_window_command(&win_clone, "bigfile.progress", Some(&payload));
+            }
+        })
+    })
+    .await;
+
+    {
+        let bf = app.state::<BigFiles>();
+        let mut map = bf.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&format_id);
+    }
+
+    res
 }
 
 #[tauri::command]
@@ -2026,12 +2378,12 @@ mod tests {
         assert!(doc.dirty);
         assert_eq!(doc.slice_utf16(m.from, m.from + 10), "REPLACED😀");
 
-        let u = doc.undo(4096);
+        let u = doc.undo(4096, None);
         assert!(u.ok);
         assert!(!doc.dirty);
         assert_eq!(doc.slice_utf16(m.from, m.to), "FINDME_BOUNDARY");
 
-        let r = doc.redo(4096);
+        let r = doc.redo(4096, None);
         assert!(r.ok);
         assert!(doc.dirty);
         assert_eq!(doc.slice_utf16(m.from, m.from + 10), "REPLACED😀");
@@ -2091,7 +2443,7 @@ mod tests {
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let win_mid = doc.window(doc.total_utf16 / 2, 32 * 1024, true, None);
+        let win_mid = doc.window(doc.total_utf16 / 2, 32 * 1024, true, None, None);
         let win_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         let t2 = Instant::now();

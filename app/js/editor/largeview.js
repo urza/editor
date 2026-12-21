@@ -29,7 +29,10 @@ import {
   toggleTabFocusMode,
 } from "@codemirror/commands";
 import { indentUnit } from "@codemirror/language";
+import { isFormattableLang } from "./formatters.js";
+import { detectFromName, sniff } from "./lang.js";
 import { LARGE_SAVE_DELAY_MS, formatBytes, windowCharsFor } from "./largefile.js";
+import { largeHighlightExtensions, setLargeHighlightConfig } from "./largehighlight.js";
 import { phoneListOpen, phoneMode } from "../ui/shell.js";
 
 /** Marks programmatic window swaps so `updateListener` never echoes them as edits. */
@@ -177,6 +180,40 @@ export function mountLargeView({
     return activeId ? largeFiles.get(activeId) : null;
   }
 
+  /** @param {string} text */
+  function emitNotice(text) {
+    editorEvents.dispatchEvent(new CustomEvent("notice", { detail: { text } }));
+  }
+
+  /**
+   * Resolve the syntax/format language for a large-file session from explicit
+   * user syntax, filename extension, or sniffing the first 16 KiB window.
+   * @param {import("./largefile.js").LargeSession} session
+   * @returns {string}
+   */
+  function resolveSessionLang(session) {
+    const record = store.get(session.id);
+    let lang = "";
+    if (record?.lang && record.langSource === "user") {
+      lang = record.lang;
+    } else if (record?.file?.name) {
+      lang = detectFromName(record.file.name);
+    } else {
+      const fromName = session.name && session.name.includes(".") ? detectFromName(session.name) : "";
+      if (fromName && fromName !== "markdown") {
+        lang = fromName;
+      } else if (session.window?.windowStart === 0 && session.window.text) {
+        lang = sniff(session.window.text.slice(0, 16 * 1024), session.totalUtf16);
+      } else if (session.lang && session.lang !== "plain") {
+        lang = session.lang;
+      } else {
+        lang = fromName || "markdown";
+      }
+    }
+    session.lang = lang;
+    return lang;
+  }
+
   /** Build a lean CM6 EditorState for a large-file window. @param {import("./largefile.js").LargeSession} session */
   function buildWindowState(session) {
     const win = session.window;
@@ -186,6 +223,8 @@ export function mountLargeView({
     const docLen = text.length;
     const selAnchor = Math.max(0, Math.min(session.anchorUtf16 - winStart, docLen));
     const selHead = Math.max(0, Math.min(session.cursorUtf16 - winStart, docLen));
+    const lang = resolveSessionLang(session);
+    const startLexState = win?.startLexState ?? 0;
 
     return EditorState.create({
       doc: text,
@@ -197,9 +236,11 @@ export function mountLargeView({
         readOnlyCompartment.of(readOnlyExt(session.readOnly)),
         wrapCompartment.of(wrapExtension()),
         indentUnit.of("\t"),
+        ...largeHighlightExtensions(lang, startLexState),
         searchHighlightField,
         keymap.of([
           { key: "Tab", run: insertTab, shift: indentLess },
+          { key: "Mod-k Mod-d", run: () => (void formatDocument(), true) },
           { key: "Mod-z", run: () => (void undo(), true) },
           { key: "Mod-y", run: () => (void redo(), true) },
           { key: "Mod-Shift-z", run: () => (void redo(), true) },
@@ -355,6 +396,10 @@ export function mountLargeView({
       effects: [
         lineNumberCompartment.reconfigure(lineNumbersExt(win.startLine)),
         readOnlyCompartment.reconfigure(readOnlyExt(session.readOnly)),
+        setLargeHighlightConfig.of({
+          lang: session.lang || "plain",
+          startLexState: win.startLexState ?? 0,
+        }),
       ],
       annotations: windowSwapAnnotation.of(true),
     });
@@ -445,6 +490,20 @@ export function mountLargeView({
           ? `Indexing ${totalStr}…`
           : `Loading ${pct}% · ${loadedStr} / ${totalStr}`;
       loadCancelBtn.hidden = false;
+    } else if (session.formatting) {
+      loadingEl.hidden = false;
+      loadNameEl.textContent = session.name;
+      const total = session.formatTotalBytes || session.totalBytes;
+      const pct =
+        total > 0 ? Math.min(100, Math.round((session.formatDoneBytes / total) * 100)) : 0;
+      loadFillEl.style.width = pct + "%";
+      const doneStr = formatBytes(session.formatDoneBytes);
+      const totalStr = formatBytes(total);
+      loadMetaEl.textContent =
+        pct >= 100
+          ? `Indexing ${totalStr}…`
+          : `Formatting ${pct}% · ${doneStr} / ${totalStr}`;
+      loadCancelBtn.hidden = false;
     } else if (session.status === "error") {
       loadingEl.hidden = false;
       loadNameEl.textContent = session.name;
@@ -458,7 +517,12 @@ export function mountLargeView({
 
   loadCancelBtn.addEventListener("click", () => {
     const s = currentSession();
-    if (!s || s.status !== "loading") return;
+    if (!s) return;
+    if (s.formatting) {
+      void largeFiles.cancelFormat(s.id);
+      return;
+    }
+    if (s.status !== "loading") return;
     const id = s.id;
     void largeFiles.cancel(id).then(() => {
       // Close the newly-opened tab if it has never loaded any content yet.
@@ -589,7 +653,7 @@ export function mountLargeView({
     scrollThumbEl.style.transform = `translateY(${top.toFixed(1)}px)`;
 
     const pct = Math.round(clamped * 100);
-    if (s.totalLines > 50 && !s.window?.isLongLine) {
+    if (s.totalLines > 50) {
       const targetLine = 1 + Math.round(clamped * (s.totalLines - 1));
       scrollTipEl.textContent = `Line ${targetLine.toLocaleString()} · ${pct}%`;
     } else {
@@ -612,7 +676,7 @@ export function mountLargeView({
         pendingThumbRatio = null;
         const s = currentSession();
         if (!s || s.status !== "ready") break;
-        const multiLine = s.totalLines > 50 && !s.window?.isLongLine;
+        const multiLine = s.totalLines > 50;
         const targetLine = multiLine ? 1 + Math.round(ratio * (s.totalLines - 1)) : undefined;
         const centerUtf16 = Math.round(ratio * s.totalUtf16);
         const win = await largeFiles.fetchWindow(s.id, {
@@ -1053,6 +1117,58 @@ export function mountLargeView({
     store.notifyLargeEdit?.(s.id);
   }
 
+  async function formatDocument() {
+    const s = currentSession();
+    if (!s || s.status !== "ready" || s.formatting) return false;
+    if (s.readOnly) {
+      emitNotice("Read-only file. Tap Edit first.");
+      return true;
+    }
+    const lang = resolveSessionLang(s);
+    if (!isFormattableLang(lang)) return false;
+
+    const res = await largeFiles.format(s.id, { lang, cursorUtf16: s.cursorUtf16 });
+    if (!res.ok) {
+      if (res.reason === "phone-too-large") {
+        emitNotice("File too large to format on phone");
+      } else if (res.reason === "unsupported") {
+        emitNotice(res.message || "Update desktop app to format large files");
+      } else if (res.reason === "error") {
+        emitNotice("Could not format file");
+      }
+      return true;
+    }
+    if (res.changed && res.window) {
+      if (activeId === s.id) {
+        swapWindowIntoView(s, res.window, {
+          anchorUtf16: s.cursorUtf16,
+          cursorUtf16: s.cursorUtf16,
+          scrollToSelection: true,
+        });
+        if (!phoneListOpen() && !s.readOnly) view.focus();
+      }
+      scheduleSave(s);
+      store.notifyLargeEdit?.(s.id);
+    }
+    return true;
+  }
+
+  /** @param {string} id @param {string} lang */
+  function setLang(id, lang) {
+    const s = largeFiles.get(id);
+    if (!s) return;
+    largeFiles.setLang(id, lang);
+    if (activeId !== id || s.status !== "ready" || !s.window) return;
+    if (s.window.windowStart === 0) {
+      view.dispatch({
+        effects: setLargeHighlightConfig.of({ lang: s.lang, startLexState: 0 }),
+        annotations: windowSwapAnnotation.of(true),
+      });
+    } else {
+      void slideCenteredOn(id, s.cursorUtf16);
+    }
+  }
+
   // ---- Activation / Deactivation --------------------------------------------
 
   /** @param {string} id */
@@ -1088,7 +1204,7 @@ export function mountLargeView({
       return true;
     }
 
-    loadingEl.hidden = true;
+    renderLoading(s);
     view.setState(buildWindowState(s));
     requestAnimationFrame(() => {
       if (activeId !== id) return;
@@ -1098,7 +1214,7 @@ export function mountLargeView({
     });
     renderBar(s);
     editorEvents.dispatchEvent(new CustomEvent("update"));
-    if (!phoneListOpen() && !s.readOnly) view.focus();
+    if (!phoneListOpen() && !s.readOnly && !s.formatting) view.focus();
     return true;
   }
 
@@ -1207,6 +1323,15 @@ export function mountLargeView({
         text: `Loading ${s.name}… ${pct}% (${formatBytes(s.totalBytes)})`,
       };
     }
+    if (s.formatting) {
+      const total = s.formatTotalBytes || s.totalBytes;
+      const pct =
+        total > 0 ? Math.min(100, Math.round((s.formatDoneBytes / total) * 100)) : 0;
+      return {
+        loading: true,
+        text: `Formatting ${s.name}… ${pct}% (${formatBytes(total)})`,
+      };
+    }
     if (s.status !== "ready" || !s.window) {
       return { loading: true, text: "" };
     }
@@ -1248,6 +1373,8 @@ export function mountLargeView({
     closePanel,
     undo,
     redo,
+    formatDocument,
+    setLang,
     jumpToOffset,
     jumpToLine,
     saveSession,

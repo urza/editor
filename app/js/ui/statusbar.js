@@ -222,6 +222,10 @@ export function mountStatusbar(store, sync, zoom, view, keyring, largeOpts = {})
       notice("Plain text mode (large note)");
     }
   });
+  editorEvents.addEventListener("notice", (event) => {
+    const text = /** @type {CustomEvent} */ (event).detail?.text;
+    if (typeof text === "string" && text) notice(text);
+  });
   // A note switch is view.setState, which runs no update listener.
   store.events.addEventListener("active", () => {
     clearTimeout(countTimer);
