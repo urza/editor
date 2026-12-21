@@ -22,6 +22,7 @@ const CHORDS = {
   KeyW: "buffer.close",
 };
 const SHIFT_CHORDS = {
+  KeyA: "attach.pick",
   KeyN: "workspace.new",
   KeyW: "workspace.close",
 };

@@ -24,6 +24,7 @@ export function mountThumb() {
   const menu = /** @type {HTMLElement} */ (document.getElementById("thumb-menu"));
   const scrim = /** @type {HTMLElement} */ (document.getElementById("thumb-scrim"));
   const newButton = /** @type {HTMLElement} */ (document.getElementById("thumb-new"));
+  const attachButton = /** @type {HTMLElement} */ (document.getElementById("thumb-attach"));
   const listButton = /** @type {HTMLElement} */ (document.getElementById("thumb-list"));
   const settingsButton = /** @type {HTMLElement} */ (document.getElementById("thumb-settings"));
 
@@ -70,6 +71,20 @@ export function mountThumb() {
     run("settings.close");
     run("sidebar.autoclose");
     run("buffer.new");
+  });
+
+  attachButton.addEventListener("click", async () => {
+    set(false);
+    run("settings.close");
+    // Tapping Attach from the note list creates a new note first and opens the
+    // Attach bottom sheet for it; tapping inside a note attaches to that note.
+    if (listOpen()) {
+      run("sidebar.autoclose");
+      const created = await run("buffer.new");
+      run("attach.sheet", created?.id);
+    } else {
+      run("attach.sheet");
+    }
   });
 
   listButton.addEventListener("click", () => {

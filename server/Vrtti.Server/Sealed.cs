@@ -14,7 +14,7 @@ public static class Sealed
     const string AgeHeader = "-----BEGIN AGE ENCRYPTED FILE-----";
 
     /// <summary>The meta fields a note may show the server. The secret ones live in <c>sealed</c>.</summary>
-    static readonly HashSet<string> AllowedMeta = ["kind", "enc", "sealed"];
+    static readonly HashSet<string> AllowedMeta = ["kind", "enc", "sealed", "files"];
 
     /// <summary>Null when the row may be stored, else the reason for a 400.</summary>
     public static string? Check(string kind, string? content, JsonElement? meta)
@@ -39,13 +39,29 @@ public static class Sealed
         {
             if (!AllowedMeta.Contains(field.Name))
             {
-                return "meta may hold only kind, enc and sealed";
+                return "meta may hold only kind, enc, sealed and files";
             }
 
             if (field.Name == "sealed"
                 && (field.Value.ValueKind != JsonValueKind.String || !IsAge(field.Value.GetString())))
             {
                 return "meta.sealed must be an armored age file";
+            }
+
+            if (field.Name == "files")
+            {
+                if (field.Value.ValueKind != JsonValueKind.Array)
+                {
+                    return "meta.files must be an array of file ids";
+                }
+
+                foreach (var item in field.Value.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String || !FileStore.IsFileId(item.GetString()))
+                    {
+                        return "meta.files entries must be 32-char lowercase hex ids";
+                    }
+                }
             }
         }
 

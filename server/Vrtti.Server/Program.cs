@@ -47,6 +47,7 @@ builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 
 builder.Services.AddSingleton(new Db(dbPath));
 // TryAdd: the tests register a clock of their own first, to expire a join code.
 builder.Services.TryAddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<FileStore>();
 // The user's language model for "Add diacritics (vllm)" and "Ask model (vllm)", if VRTTI_MODEL_URL is set.
 builder.Services.AddSingleton(ModelSettings.FromEnvironment());
 builder.Services.AddSingleton<ModelCheckCache>();
@@ -55,9 +56,17 @@ builder.Services.AddSingleton<ModelCheckCache>();
 builder.Services.AddHttpClient<DiacriticsModel>(client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy
     .WithOrigins(origins)
-    // The X-Vrtti-* headers name the caller of a model request for the log (Model.cs).
-    .WithHeaders("Authorization", "Content-Type", "X-Vrtti-Device", "X-Vrtti-Run", "X-Vrtti-Part")
-    .WithMethods("GET", "POST", "DELETE")));
+    // X-Vrtti-* headers name model callers for the log; Tus-* and Upload-* headers support
+    // cross-origin resumable attachment uploads to /api/tus.
+    .WithHeaders(
+        "Authorization", "Content-Type",
+        "X-Vrtti-Device", "X-Vrtti-Run", "X-Vrtti-Part",
+        "Tus-Resumable", "Upload-Length", "Upload-Metadata", "Upload-Offset",
+        "Upload-Concat", "Upload-Defer-Length", "X-HTTP-Method-Override")
+    .WithExposedHeaders(
+        "Location", "Upload-Offset", "Upload-Length", "Tus-Resumable",
+        "Tus-Version", "Tus-Max-Size", "Tus-Extension", "Upload-Expires", "Upload-Metadata")
+    .WithMethods("GET", "POST", "DELETE", "HEAD", "PATCH", "OPTIONS")));
 
 var app = builder.Build();
 
@@ -113,18 +122,20 @@ app.Use(async (context, next) =>
     }
 
     var db = context.RequestServices.GetRequiredService<Db>();
-    if (path.StartsWithSegments("/api/model"))
+    if (path.StartsWithSegments("/api/model")
+        || path.StartsWithSegments("/api/tus")
+        || path.StartsWithSegments("/api/files"))
     {
-        // Model calls wait on an external LLM for seconds and touch no SQLite tables, so
-        // close the connection immediately instead of holding one across the HTTP call.
-        using var modelConn = db.Open();
-        if (Devices.ByTokenHash(modelConn, Devices.HashToken(bearer)) is not { } modelCaller)
+        // Model calls and media streams can stay open for seconds or minutes on slow links,
+        // so close the SQLite auth connection right away instead of holding it across I/O.
+        using var authConn = db.Open();
+        if (Devices.ByTokenHash(authConn, Devices.HashToken(bearer)) is not { } streamCaller)
         {
             await Unauthorized(context, "unauthorized");
             return;
         }
 
-        context.Items[typeof(Caller)] = modelCaller;
+        context.Items[typeof(Caller)] = streamCaller;
     }
     else
     {
@@ -151,7 +162,7 @@ api.MapGet("/health", () => Results.Ok(new { ok = true }));
 var build = long.Parse(typeof(Program).Assembly
     .GetCustomAttributes<AssemblyMetadataAttribute>()
     .First(attribute => attribute.Key == "BuildStamp").Value!);
-api.MapGet("/version", () => Results.Ok(new { build }));
+api.MapGet("/version", () => Results.Ok(new { build, files = true }));
 
 var startedAt = DateTimeOffset.UtcNow;
 var uptime = System.Diagnostics.Stopwatch.StartNew();
@@ -203,6 +214,7 @@ api.MapGet("/status", async (HttpContext context, Db db, DiacriticsModel model, 
 DeviceApi.Map(api);
 SpaceApi.Map(api);
 IntroductionApi.Map(api);
+FileEndpoints.Map(app, api);
 
 // Behind the token, unlike /version: whether a model exists is nobody else's business.
 // "diacritics" and "prompt" say only that a model is set, and the app shows the vLLM
@@ -352,7 +364,7 @@ api.MapGet("/changes", (HttpContext context, Db db, long? since, int? limit, str
     return Results.Ok(new ChangesResponse(visible, next, more));
 });
 
-api.MapPost("/docs/{id}/revisions", (HttpContext context, Db db, TimeProvider clock, string id, PushRequest request) =>
+api.MapPost("/docs/{id}/revisions", async (HttpContext context, Db db, FileStore fileStore, TimeProvider clock, string id, PushRequest request) =>
 {
     var caller = context.Caller();
     if (request.Kind is not ("text" or "deleted" or "detached"))
@@ -427,8 +439,21 @@ api.MapPost("/docs/{id}/revisions", (HttpContext context, Db db, TimeProvider cl
     var seq = Revisions.Insert(
         conn, id, rev, request.Kind, request.Content, meta,
         caller.Id, request.ClientTime, serverTime, space, prevSpace);
+
+    // Update active blob references only when the push is a tombstone or explicitly
+    // sends meta.files. Older clients pushing text without meta.files preserve existing refs.
+    if (request.Kind is "deleted" or "detached")
+    {
+        FileStore.UpdateDocRefs(conn, id, [], serverTime);
+    }
+    else if (FileStore.TryReadMetaFiles(request.Meta, out var fileIds))
+    {
+        FileStore.UpdateDocRefs(conn, id, fileIds, serverTime);
+    }
+
     transaction.Commit();
 
+    await fileStore.MaybeRunCleanupAsync(context.RequestAborted);
     return Results.Created($"/api/docs/{id}/revisions/{rev}", new PushResponse(rev, seq));
 });
 

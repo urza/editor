@@ -6,7 +6,11 @@
 // tested in Node (tests/backup.test.mjs). A second run of the same backup
 // writes the same names again, so the folder stays one copy, not a pile.
 
-import { fileIn, writeFile } from "../storage/fsa.js";
+import { dirIn, fileIn, writeFile, writeFileBytes } from "../storage/fsa.js";
+import { getFileBlob } from "../storage/idb.js";
+import { pickDiskAttachmentName } from "../files/crypto.js";
+import { readPlainAttachmentBytes } from "../files/store.js";
+import { stemOfSpaceFile } from "./spacefiles.js";
 
 // What Windows forbids in a file name, plus the control characters. The
 // backup folder may be on any disk, so the strictest system decides.
@@ -53,16 +57,48 @@ export function fileNames(notes, ext) {
 }
 
 /**
- * Write the files. Armored age is text, which is what the native write takes,
- * so both kinds of backup go through the same write.
+ * Write the note files and export locally available attachment files into
+ * sibling `<stem>/` folders matching the desktop space-folder layout.
  * @param {any} dir A picked folder.
- * @param {{name: string, content: string}[]} files
- * @returns {Promise<number>} How many files were written.
+ * @param {{
+ *   name: string,
+ *   content: string,
+ *   files?: import("../storage/idb.js").AttachmentMeta[],
+ *   record?: import("../storage/idb.js").BufferRecord,
+ *   encrypted?: boolean,
+ * }[]} files
+ * @returns {Promise<number>} How many notes were written.
  */
 export async function writeFiles(dir, files) {
   let written = 0;
   for (const file of files) {
     await writeFile(await fileIn(dir, file.name), file.content);
+    if (Array.isArray(file.files) && file.files.length > 0) {
+      const stem = stemOfSpaceFile(file.name);
+      if (stem) {
+        let sub = null;
+        const taken = new Set();
+        for (const att of file.files) {
+          try {
+            let bytes;
+            let diskName;
+            if (file.encrypted) {
+              const row = await getFileBlob(att.id);
+              if (!row) continue;
+              bytes = row.bytes;
+              diskName = att.id;
+            } else {
+              bytes = await readPlainAttachmentBytes(file.record, att, { download: false });
+              diskName = pickDiskAttachmentName(att.name, taken);
+            }
+            if (!sub) sub = await dirIn(dir, stem, { create: true });
+            await writeFileBytes(await fileIn(sub, diskName), bytes);
+          } catch {
+            // Skip attachments that are not cached locally on this device.
+          }
+        }
+      }
+    }
     written++;
   }
   return written;

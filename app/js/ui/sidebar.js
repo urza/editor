@@ -18,6 +18,8 @@ import { register, run } from "../commands/registry.js";
 import { editorEvents } from "../editor/editor.js";
 import { openMenu } from "./menu.js";
 import { onPhoneModeChange, phoneListOpen, phoneMode, watchBack } from "./shell.js";
+import { extLabel, formatDuration, isVideo, isVisual, isVoice } from "../files/crypto.js";
+import { ensureThumbUrl, fileEvents, getListThumbs, getThumbUrlSync } from "../files/store.js";
 
 /** @typedef {import("../storage/idb.js").BufferRecord} BufferRecord */
 /** @typedef {import("../model/folders.js").Entry} Entry */
@@ -58,6 +60,21 @@ function makeTrashIcon() {
 
 function makeRestoreIcon() {
   return makeIcon("M5 5L2 8l3 3M2.5 8h7a3 3 0 0 1 0 6H7");
+}
+
+function makePaperclipIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "attach-mark-icon");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute(
+    "d",
+    "M10.8 4.4L5.6 9.6a1.9 1.9 0 0 0 2.7 2.7l5.5-5.5a3.2 3.2 0 0 0-4.5-4.5L3.6 8a4.5 4.5 0 0 0 6.4 6.4l4.5-4.5"
+  );
+  svg.appendChild(path);
+  return svg;
 }
 
 /**
@@ -573,6 +590,17 @@ export function mountSidebar(store, folders, sync, workspaces) {
     // for it: there is no keyboard for Ctrl+A, Ctrl+C.
     items.push({ label: "Copy text", icon: "copy", act: () => run("doc.copy", record.id) });
 
+    items.push({
+      label: "Attach file…",
+      icon: "attach",
+      act: () => open(() => run("attach.pick", record.id)),
+    });
+    items.push({
+      label: "Record voice memo",
+      icon: "mic",
+      act: () => open(() => run("attach.record", record.id)),
+    });
+
     // Czech without diacritics (.work/mixed-spellcheck/plan.md). On a phone
     // this menu is the one place for the commands; from here they work on
     // the whole note. "(vllm)" only when the sync server has a model: the
@@ -870,7 +898,9 @@ export function mountSidebar(store, folders, sync, workspaces) {
         const span = document.createElement("span");
         span.className = "buffer-preview";
         span.textContent = preview;
-        li.appendChild(span);
+        const mediaStrip = li.querySelector(".row-media-strip");
+        if (mediaStrip) li.insertBefore(span, mediaStrip);
+        else li.appendChild(span);
       }
       previewObserver?.unobserve(li);
     } else {
@@ -879,6 +909,104 @@ export function mountSidebar(store, folders, sync, workspaces) {
         previewObserver?.observe(li);
       }
     }
+  }
+
+  /**
+   * Build the phone note-list attachment strip (voice chip, first 4 square
+   * thumbs + up to 3 stacked thumbs peeking behind + extra count, and file
+   * extension chips), or a single compact count chip when `Pictures in the note
+   * list` is off. Hidden when the note is PIN-locked.
+   * @param {HTMLElement} li @param {BufferRecord} record
+   */
+  function syncPhoneRowMedia(li, record) {
+    const existing = li.querySelector(".row-media-strip");
+    const files = record.files;
+    if (!files?.length || store.isPinLocked(record.id) || (record.enc && !store.isUnlocked)) {
+      existing?.remove();
+      return;
+    }
+
+    const strip = document.createElement("div");
+    strip.className = "row-media-strip";
+
+    if (!getListThumbs()) {
+      const chip = document.createElement("span");
+      chip.className = "row-attach-chip";
+      chip.append(makePaperclipIcon(), document.createTextNode(String(files.length)));
+      strip.appendChild(chip);
+    } else {
+      const voices = files.filter(isVoice);
+      const visuals = files.filter(isVisual);
+      const others = files.filter((f) => !isVoice(f) && !isVisual(f));
+
+      if (voices.length > 0) {
+        const chip = document.createElement("span");
+        chip.className = "row-voice-chip";
+        const firstDur = voices[0].ms ? formatDuration(voices[0].ms) : "Voice";
+        chip.textContent = voices.length === 1 ? "▶ " + firstDur : "▶ " + voices.length;
+        strip.appendChild(chip);
+      }
+
+      /** @param {import("../storage/idb.js").AttachmentMeta} entry */
+      const makeThumb = (entry) => {
+        const box = document.createElement("span");
+        box.className = "row-thumb";
+        const img = document.createElement("img");
+        img.alt = "";
+        img.loading = "lazy";
+        img.decoding = "async";
+        const url = getThumbUrlSync(entry);
+        if (url) {
+          img.src = url;
+        } else {
+          void ensureThumbUrl(entry, { download: true }).then((u) => {
+            if (u && img.isConnected) img.src = u;
+          });
+        }
+        box.appendChild(img);
+        if (isVideo(entry)) {
+          const play = document.createElement("span");
+          play.className = "row-thumb-play";
+          play.textContent = "▶";
+          box.appendChild(play);
+        }
+        return box;
+      };
+
+      const flat = visuals.slice(0, 4);
+      for (const v of flat) strip.appendChild(makeThumb(v));
+      const stacked = visuals.slice(4, 7);
+      if (stacked.length > 0) {
+        const stack = document.createElement("span");
+        stack.className = "row-thumb-stack";
+        for (const v of stacked) stack.appendChild(makeThumb(v));
+        strip.appendChild(stack);
+      }
+      const extraVisuals = visuals.length - 7;
+      if (extraVisuals > 0) {
+        const more = document.createElement("span");
+        more.className = "row-more-count";
+        more.textContent = "+" + extraVisuals;
+        strip.appendChild(more);
+      }
+
+      const shownOthers = others.slice(0, 2);
+      for (const f of shownOthers) {
+        const chip = document.createElement("span");
+        chip.className = "row-file-chip";
+        chip.textContent = extLabel(f.name);
+        strip.appendChild(chip);
+      }
+      if (others.length > 2) {
+        const more = document.createElement("span");
+        more.className = "row-more-count";
+        more.textContent = "+" + (others.length - 2);
+        strip.appendChild(more);
+      }
+    }
+
+    if (existing) existing.replaceWith(strip);
+    else li.appendChild(strip);
   }
 
   /** @param {BufferRecord} record @param {{closable: boolean, showRecentAge?: boolean}} opts */
@@ -931,6 +1059,16 @@ export function mountSidebar(store, folders, sync, workspaces) {
     title.textContent = titleText;
     li.appendChild(title);
 
+    const isPhone = phoneMode();
+    if (!isPhone && record.files?.length) {
+      const mark = document.createElement("span");
+      mark.className = "buffer-mark buffer-attach-mark";
+      const n = record.files.length;
+      mark.title = n === 1 ? "1 attachment" : n + " attachments";
+      mark.append(makePaperclipIcon(), document.createTextNode(String(n)));
+      li.appendChild(mark);
+    }
+
     if (store.needsReconnect(record)) {
       const warn = document.createElement("button");
       warn.className = "buffer-warn";
@@ -969,7 +1107,6 @@ export function mountSidebar(store, folders, sync, workspaces) {
     // Only build `.buffer-time` and `.buffer-preview` in phone mode: desktop CSS
     // hides both (`display: none`), and `onPhoneModeChange` calls `render()`
     // whenever a window enters or leaves `html.phone`.
-    const isPhone = phoneMode();
     if (isPhone) {
       const time = document.createElement("span");
       time.className = "buffer-time";
@@ -1031,6 +1168,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
 
     if (isPhone) {
       syncPhoneRowPreview(li, record, titleText);
+      syncPhoneRowMedia(li, record);
     }
 
     li.addEventListener("click", () => {
@@ -1445,6 +1583,14 @@ export function mountSidebar(store, folders, sync, workspaces) {
     name.textContent = entry.name;
     li.appendChild(name);
 
+    if (!isDir && entry.pairedDir) {
+      const mark = document.createElement("span");
+      mark.className = "buffer-mark buffer-attach-mark";
+      mark.title = "Attachments in " + entry.pairedDir.name + "/";
+      mark.append(makePaperclipIcon());
+      li.appendChild(mark);
+    }
+
     li.addEventListener("click", () => {
       if (!isDir) {
         // Every file row opens, including binary-looking ones. Sublime lists
@@ -1455,7 +1601,13 @@ export function mountSidebar(store, folders, sync, workspaces) {
         // to a page (architecture.md §2).
         const folderName = folders.folders.get(folderId)?.name ?? "";
         const path = folderName + "/" + entry.path;
-        open(() => run("folder.openFile", { handle: entry.handle, path }));
+        open(() =>
+          run("folder.openFile", {
+            handle: entry.handle,
+            path,
+            pairedDir: entry.pairedDir,
+          })
+        );
         return;
       }
       if (expanded.has(key)) expanded.delete(key);
@@ -1480,6 +1632,9 @@ export function mountSidebar(store, folders, sync, workspaces) {
       return;
     }
     for (const entry of level) {
+      // Hide sibling attachment folders (`trip/` paired with `trip.md`) so a
+      // paired note stays one row in the sidebar tree.
+      if (entry.kind === "directory" && entry.pairedWithNote) continue;
       out.push(treeRow(folderId, entry, depth));
       if (entry.kind === "directory" && expanded.has(levelKey(folderId, entry.path))) {
         addLevel(folderId, entry.path, depth + 1, out);
@@ -1943,6 +2098,7 @@ export function mountSidebar(store, folders, sync, workspaces) {
     }
   });
   store.events.addEventListener("unlock", () => {
+    if (phoneMode()) render();
     if (phoneListOpen()) scheduleVisiblePreviews();
   });
   store.events.addEventListener("active", () => render({ reveal: true }));
@@ -1962,8 +2118,15 @@ export function mountSidebar(store, folders, sync, workspaces) {
   // busy" is no reason to keep showing a locked note. All of them, not only
   // the encrypted ones: the redraw puts the others back.
   store.events.addEventListener("lock", () => {
-    for (const el of sidebar.querySelectorAll(".buffer-preview")) el.remove();
+    for (const el of sidebar.querySelectorAll(".buffer-preview, .row-media-strip")) el.remove();
     render();
+  });
+  store.events.addEventListener("files", () => render());
+  fileEvents.addEventListener("settings", () => {
+    if (phoneMode()) render();
+  });
+  fileEvents.addEventListener("blob", () => {
+    if (phoneMode()) render();
   });
   // A new color or a new member list changes the bars and the menus (§27).
   sync?.events.addEventListener("spaces", () => render());

@@ -333,25 +333,53 @@ export function mountStatusbar(store, sync, zoom, view, keyring, largeOpts = {})
    * to read (readTime), or, when sticky, until the next notice: a model can
    * take many seconds, and a short "asking the model…" followed by a quiet
    * bar looks like a command that did nothing. endNotice ends a sticky one.
-   * @param {string} text @param {boolean} [sticky]
+   * Passing `{ action: { label, run }, durationMs }` turns #notice into an
+   * actionable toast (e.g. "Attachment removed" + Undo) visible on both
+   * desktop and phone.
+   * @param {string} text
+   * @param {boolean | { sticky?: boolean, durationMs?: number, action?: { label: string, run: () => void } }} [opts]
    */
-  function notice(text, sticky = false) {
+  function notice(text, opts = false) {
+    const sticky = typeof opts === "boolean" ? opts : Boolean(opts?.sticky);
+    const action = typeof opts === "object" && opts ? opts.action : undefined;
+    const durationMs =
+      typeof opts === "object" && opts && typeof opts.durationMs === "number"
+        ? opts.durationMs
+        : readTime(text);
+
     clearTimeout(noticeTimer);
     statusState.textContent = text;
     statusState.title = text;
     statusState.classList.remove("problem");
     statusState.classList.add("notice");
-    phoneNotice.textContent = text;
+    phoneNotice.replaceChildren();
+    phoneNotice.classList.toggle("has-action", Boolean(action));
+    if (action) {
+      const span = document.createElement("span");
+      span.textContent = text;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "notice-action";
+      btn.textContent = action.label;
+      btn.addEventListener("click", () => {
+        endNotice();
+        action.run();
+      });
+      phoneNotice.append(span, btn);
+    } else {
+      phoneNotice.textContent = text;
+    }
     phoneNotice.hidden = false;
     // A sticky notice still holds a timer handle, so renderState leaves it
     // alone until it ends.
-    noticeTimer = setTimeout(endNotice, sticky ? 2 ** 31 - 1 : readTime(text));
+    noticeTimer = setTimeout(endNotice, sticky ? 2 ** 31 - 1 : durationMs);
   }
 
   function endNotice() {
     clearTimeout(noticeTimer);
     noticeTimer = undefined;
     statusState.classList.remove("notice");
+    phoneNotice.classList.remove("has-action");
     phoneNotice.hidden = true;
     renderState();
   }

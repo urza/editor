@@ -287,6 +287,41 @@ export function createLargeFileManager() {
     return session;
   }
 
+  /**
+   * Stream a browser `File` or `Blob` without a FileSystemFileHandle (for
+   * example a plain-text file dropped in Firefox or Safari) into the Web Worker
+   * backend so large drops never block the main thread via `file.text()`.
+   * @param {{ id: string, name: string, blob: Blob }} opts
+   * @returns {LargeSession}
+   */
+  function openBlob({ id, name, blob }) {
+    close(id);
+    const session = makeSession(id, name, "worker", null, blob.size);
+    sessions.set(id, session);
+    emit("change", { id, session });
+
+    const initialChars = windowCharsFor(false);
+    const onProgress = ({ loadedBytes, totalBytes }) => {
+      if (sessions.get(id) !== session || session.status !== "loading") return;
+      session.loadedBytes = loadedBytes;
+      if (totalBytes > 0) session.totalBytes = totalBytes;
+      emit("progress", { id, session });
+    };
+
+    workerLargeBackend
+      .openFile(blob, session.openId, initialChars, onProgress)
+      .then(async (opened) => {
+        if (sessions.get(id) !== session || session.status === "cancelled") {
+          if (opened?.sessionId) await workerLargeBackend.close(opened.sessionId);
+          return;
+        }
+        finishOpen(session, opened);
+      })
+      .catch((err) => failOpen(id, session, err));
+
+    return session;
+  }
+
   /** @param {LargeSession} session @param {any} opened */
   function finishOpen(session, opened) {
     session.sessionId = opened.sessionId;
@@ -619,6 +654,7 @@ export function createLargeFileManager() {
     all: () => [...sessions.values()],
     openDiskFile,
     openMemoryText,
+    openBlob,
     cancel,
     close,
     fetchWindow,

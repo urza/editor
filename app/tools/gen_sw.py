@@ -46,10 +46,9 @@ PRELOAD_BLOCK_RE = re.compile(
 EXCLUDE_DIRS = {"tools"}
 EXCLUDE_FILES = {"sw.js", "sw-precache.js", "screenshot.png", "VENDOR.md"}
 
-# Also not precached: the ~4,000 Twemoji SVGs. Precaching them would turn every
-# install into an 11 MB, 4,000-request download for emoji the user may never
-# type. sw.js caches each one on first use instead, in cache "vrtti-emoji".
-EXCLUDE_TREES = ("vendor/twemoji",)
+# Also not precached: the ~4,000 Twemoji SVGs and lazy media bundles (tus.min.js,
+# mediabunny.min.js). sw.js caches each file on first use instead.
+EXCLUDE_TREES = ("vendor/twemoji", "vendor/lazy")
 
 
 def build_stamp():

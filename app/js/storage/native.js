@@ -27,11 +27,11 @@
  * @property {string} path  Absolute, for display only. The page never sends it back.
  */
 
-/** @param {string} command @param {object} args */
-function invoke(command, args) {
+/** @param {string} command @param {any} args @param {object} [options] */
+function invoke(command, args, options) {
   const core = /** @type {any} */ (window).__TAURI__?.core;
   if (!core) return Promise.reject(new Error("no shell IPC"));
-  return core.invoke(command, args);
+  return options ? core.invoke(command, args, options) : core.invoke(command, args);
 }
 
 /**
@@ -54,10 +54,10 @@ export function fromDiskError(err) {
   return error;
 }
 
-/** @param {string} command @param {object} args */
-async function call(command, args) {
+/** @param {string} command @param {any} args @param {object} [options] */
+async function call(command, args, options) {
   try {
-    return await invoke(command, args);
+    return await invoke(command, args, options);
   } catch (err) {
     throw fromDiskError(err);
   }
@@ -172,19 +172,50 @@ class NativeDirectoryHandle extends NativeHandle {
   }
 
   /**
-   * Pure: no command runs here. The FSA version would throw NotFoundError for
-   * a missing directory, but model/folders.js only walks down to list a level,
-   * and the disk_list that follows throws the same NotFoundError. One command
-   * per level instead of one per segment.
-   * @param {string} name
+   * When `{ create: true }` is passed, creates the directory on disk via `disk_mkdir`
+   * so paired `<stem>/` attachment folders match the FSA `getDirectoryHandle` contract.
+   * Without `create`, stays pure so `folders.js` avoids extra IPC per tree segment.
+   * @param {string} name @param {{create?: boolean}} [options]
    */
-  async getDirectoryHandle(name) {
+  async getDirectoryHandle(name, options) {
+    const nextPath = childPath(this.path, name);
+    if (options?.create) {
+      await call("disk_mkdir", { root: this.root, path: nextPath });
+    }
     return new NativeDirectoryHandle({
       name,
       root: this.root,
       rootPath: this.rootPath,
-      path: childPath(this.path, name),
+      path: nextPath,
     });
+  }
+
+  /**
+   * Rename this subdirectory inside its parent directory (`disk_rename`).
+   * Used when a space-folder note renames `trip.md` alongside `trip/`.
+   * @param {string} newName
+   */
+  async move(newName) {
+    const result = await call("disk_rename", {
+      root: this.root,
+      path: this.path,
+      newName,
+    });
+    this.path = result.path;
+    this.name = result.name;
+  }
+
+  /**
+   * Remove a child file or subdirectory (`{ recursive: true }` for paired `<stem>/`).
+   * @param {string} name @param {{recursive?: boolean}} [options]
+   */
+  async removeEntry(name, options) {
+    const target = childPath(this.path, name);
+    if (options?.recursive) {
+      await call("disk_remove_dir", { root: this.root, path: target });
+    } else {
+      await call("disk_remove", { root: this.root, path: target });
+    }
   }
 
   /**
@@ -242,6 +273,22 @@ class NativeFileHandle extends NativeHandle {
   }
 
   /**
+   * Read at most `maxBytes` from the start of the file without pulling the
+   * entire file over IPC (used to sniff unknown extensions before large-files).
+   * @param {number} maxBytes
+   * @returns {Promise<Uint8Array>}
+   */
+  async readPrefix(maxBytes) {
+    const raw = await call("disk_read_bytes", {
+      root: this.root,
+      path: this.path,
+      maxBytes,
+    });
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
+    return bytes.length > maxBytes ? bytes.subarray(0, maxBytes) : bytes;
+  }
+
+  /**
    * Single-IPC atomic write for the native shell: passes `expectedMtime` so
    * Rust checks external modifications before rename and returns the new
    * `mtime` in one round trip instead of `disk_stat` -> `disk_write` -> `disk_stat`.
@@ -256,6 +303,21 @@ class NativeFileHandle extends NativeHandle {
         ? { root: this.root, path: this.path, text }
         : { root: this.root, path: this.path, text, expectedMtime };
     return call("disk_write", args);
+  }
+
+  /**
+   * Atomic raw binary write via `disk_write_bytes` (raw IPC body + percent-encoded path header).
+   * @param {ArrayBuffer | Uint8Array} data
+   * @returns {Promise<{mtime: number}>}
+   */
+  async writeBytes(data) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    return call("disk_write_bytes", bytes, {
+      headers: {
+        "x-vrtti-root": this.root,
+        "x-vrtti-path": encodeURIComponent(this.path),
+      },
+    });
   }
 
   /**
@@ -426,6 +488,14 @@ export function reviveHandle(value) {
  */
 export async function reveal(handle) {
   await call("disk_reveal", { root: handle.root, path: handle.path });
+}
+
+/**
+ * Open a file in the OS default application (`disk_open_default`).
+ * @param {{root: string, path: string}} handle A native file handle.
+ */
+export async function openDefault(handle) {
+  await call("disk_open_default", { root: handle.root, path: handle.path });
 }
 
 /**

@@ -26,6 +26,7 @@ import {
 import { isNativeHandle, pickFolder, reviveHandle } from "../storage/native.js";
 import { isDesktop } from "./capabilities.js";
 import { on, post } from "./channel.js";
+import { stemOfSpaceFile } from "./spacefiles.js";
 
 /** @typedef {import("../storage/idb.js").HandleRecord} FolderRecord */
 /**
@@ -160,10 +161,31 @@ export function createFolderStore({ workspaces, openWindow }) {
     loading.add(cacheKey);
     try {
       const dir = await dirHandleFor(folder, path);
-      const level = (await listDirectory(dir)).map((entry) => ({
+      const rawLevel = (await listDirectory(dir)).map((entry) => ({
         ...entry,
         path: path ? path + "/" + entry.name : entry.name,
       }));
+      // Pair `<stem>/` folders with sibling `<stem>.md` (or `.md.age`) notes so
+      // local archive folders hide the attachment subdir in the tree and render
+      // its files in the note's top gallery.
+      const noteStems = new Set(
+        rawLevel
+          .filter((e) => e.kind === "file" && /\.md(\.age)?$/i.test(e.name))
+          .map((e) => stemOfSpaceFile(e.name).toLowerCase())
+      );
+      const dirByLower = new Map(
+        rawLevel.filter((e) => e.kind === "directory").map((e) => [e.name.toLowerCase(), e.handle])
+      );
+      const level = rawLevel.map((entry) => {
+        if (entry.kind === "directory" && noteStems.has(entry.name.toLowerCase())) {
+          return { ...entry, pairedWithNote: true };
+        }
+        if (entry.kind === "file" && /\.md(\.age)?$/i.test(entry.name)) {
+          const pairedDir = dirByLower.get(stemOfSpaceFile(entry.name).toLowerCase());
+          if (pairedDir) return { ...entry, pairedDir };
+        }
+        return entry;
+      });
       listings.set(cacheKey, level);
       // Silence on an unchanged level: a focus refresh must not rebuild the
       // tree DOM under the user's pointer for nothing.

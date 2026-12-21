@@ -748,6 +748,7 @@ export function mountLargeView({
     }
     findInput.focus();
     findInput.select();
+    updateScrollbar(s);
     if (findInput.value) void runSearch(1, false);
   }
 
@@ -765,12 +766,15 @@ export function mountLargeView({
         : `Percent (0-100%) or @offset (0-${s.totalUtf16.toLocaleString()})`;
     jumpInput.value = "";
     jumpInput.focus();
+    updateScrollbar(s);
   }
 
   function closePanel() {
     if (panelMode === "none") return;
     panelMode = "none";
     panelEl.hidden = true;
+    const s = currentSession();
+    if (s && s.status === "ready") updateScrollbar(s);
     if (!phoneListOpen()) view.focus();
   }
 
@@ -1171,15 +1175,18 @@ export function mountLargeView({
     }
   });
 
-  // ResizeObserver on host (not scrollTrackEl itself, avoiding self-resize
-  // loops when scrollTrackEl.style.top adjusts to panels) keeps thumb aligned.
+  // ResizeObserver on host and view.dom (not scrollTrackEl itself, avoiding
+  // self-resize loops when scrollTrackEl.style.top adjusts to panels or
+  // #note-media) keeps the virtual scrollbar track and thumb aligned.
   if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(() => {
+    const ro = new ResizeObserver(() => {
       requestAnimationFrame(() => {
         const s = currentSession();
         if (s && s.status === "ready") updateScrollbar(s);
       });
-    }).observe(host);
+    });
+    ro.observe(host);
+    ro.observe(view.dom);
   }
 
   /**
